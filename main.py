@@ -260,7 +260,11 @@ class ForumParserPlugin(Star):
                 keepalive_timeout=10.0,
                 enable_cleanup_closed=True,
             )
-            self._http_session = aiohttp.ClientSession(trust_env=True, connector=connector)
+            self._http_session = aiohttp.ClientSession(
+                trust_env=True,
+                connector=connector,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
             self._s1_parser = None
             self._nga_parser = None
             self._bgm_parser = None
@@ -271,6 +275,7 @@ class ForumParserPlugin(Star):
             self._s1_parser = Stage1stParser(
                 self._http_session,
                 config=self._get_sub_cfg("stage1st"),
+                data_dir=self._data_dir,
                 kv_getter=self._kv_get,
                 kv_setter=self._kv_set,
             )

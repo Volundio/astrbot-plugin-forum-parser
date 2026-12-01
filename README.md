@@ -74,3 +74,4 @@ ruff format --check .
 
 - [AstrBot 插件开发指南](https://docs.astrbot.app/dev/star/plugin-new.html) & [AstrBot T2I Service](https://github.com/AstrBotDevs/astrbot-t2i-service)
 - Stage1st 不可见内容解锁机制参考自 Kangaroo0425 的油猴脚本 [查看S1不可见内容(审核中/禁言)自动版 (GreasyFork #419494)](https://greasyfork.org/zh-CN/scripts/419494-%E6%9F%A5%E7%9C%8Bs1%E4%B8%8D%E5%8F%AF%E8%A7%81%E5%86%85%E5%AE%B9-%E5%AE%A1%E6%A0%B8%E4%B8%AD-%E7%A6%81%E8%A8%80-%E8%87%AA%E5%8A%A8%E7%89%88)
+- Stage1st 麻将脸表情包资源按需取自社区整理仓库 [kawaiidora/s1emoticon](https://github.com/kawaiidora/s1emoticon)（表情版权归 Stage1st 社区及各原作者所有）

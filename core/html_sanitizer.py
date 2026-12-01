@@ -5,7 +5,7 @@ import base64
 import html
 import os
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -428,11 +428,40 @@ LEGACY_MEDIA_HOST_MAP = {
     "nga.178.com": "bbs.nga.cn",
     "img.saraba1st.com": "img.stage1st.com",
     "avatar.saraba1st.com": "avatar.stage1st.com",
-    "static.saraba1st.com": "static.stage1st.com",
     "bbs.saraba1st.com": "stage1st.com",
     "www.saraba1st.com": "stage1st.com",
     "saraba1st.com": "stage1st.com",
 }
+
+S1_SMILEY_PACK_PREFIX = {
+    "face2017": "f",
+    "carton2017": "c",
+    "animal2017": "a",
+    "device2017": "d",
+    "goose2017": "g",
+    "bundam2017": "b",
+}
+S1_SMILEY_CODE_RE = re.compile(
+    r"/smiley/(face2017|carton2017|animal2017|device2017|goose2017|bundam2017)/([0-9]{1,4})\.(?:png|gif|webp|jpg)",
+    re.IGNORECASE,
+)
+
+
+def _infer_s1_smiley_alt(url: str) -> str:
+    """从 Stage1st 麻将脸路径提取可读表情代号（如 `f:067`），避免无 alt 时全部退化为 `[表情]`。"""
+    m = S1_SMILEY_CODE_RE.search(url or "")
+    if not m:
+        return ""
+    prefix = S1_SMILEY_PACK_PREFIX.get(m.group(1).lower(), "")
+    return f"{prefix}:{m.group(2)}" if prefix else ""
+
+
+def _is_waf_challenge_headers(headers: Mapping[str, str] | None) -> bool:
+    """检测响应头是否表明请求被站点 WAF（如阿里云 ESA `denied by http_security_level`）拦截。"""
+    if not headers:
+        return False
+    tengine_err = str(headers.get("X-Tengine-Error") or "").lower()
+    return "denied by http_security_level" in tengine_err
 
 
 def rewrite_legacy_media_url(url: str) -> str:
@@ -444,6 +473,18 @@ def rewrite_legacy_media_url(url: str) -> str:
     except ValueError:
         return url
     host = (parsed.hostname or "").lower()
+    # Stage1st 已停用 static.stage1st.com / static.saraba1st.com，官方表情路径已迁移至主站 /2b/static/image/...
+    if host in {"static.stage1st.com", "static.saraba1st.com"}:
+        raw_path = parsed.path or ""
+        if raw_path.startswith("/2b/"):
+            new_path = raw_path
+        elif raw_path.startswith("/"):
+            new_path = f"/2b/static{raw_path}"
+        else:
+            new_path = f"/2b/static/{raw_path}"
+        return urlunparse(
+            ("https", "stage1st.com", new_path, parsed.params, parsed.query, parsed.fragment)
+        )
     new_host = LEGACY_MEDIA_HOST_MAP.get(host)
     if not new_host:
         return url
@@ -642,7 +683,11 @@ def _sanitize_node_tree(node: MiniNode, base_url: str) -> list[MiniNode]:
                 )
             ]
         is_smiley = _is_smiley_image(node, src)
-        alt = node.get_attr("alt") or ("表情" if is_smiley else "图片")
+        alt = node.get_attr("alt")
+        if not alt and is_smiley:
+            alt = _infer_s1_smiley_alt(src) or "表情"
+        elif not alt:
+            alt = "图片"
         if alt.lower() == "attachimg":
             alt = "帖子图片"
         if is_smiley:
@@ -916,6 +961,9 @@ async def _fetch_image_as_data_uri(
                     timeout=timeout,
                     allow_redirects=True,
                 ) as resp:
+                    if _is_waf_challenge_headers(resp.headers):
+                        last_reason = "站点开启了 WAF 人机验证拦截"
+                        break
                     if resp.status != 200:
                         last_reason = f"HTTP {resp.status}"
                         if (
@@ -976,6 +1024,9 @@ async def _fetch_image_as_data_uri(
 
                     b64 = base64.b64encode(raw).decode("ascii")
                     return f"data:{mime};base64,{b64}"
+            except aiohttp.ClientConnectorDNSError as dns_err:
+                last_reason = _format_dl_exc(dns_err)
+                break
             except Exception as e:
                 last_reason = _format_dl_exc(e)
                 if attempt + 1 < 3:
@@ -1030,6 +1081,7 @@ async def process_post_html(
     rehost_oversize_fn: Callable[[Path, str], Awaitable[str | None]] | None = None,
     out_downloaded_files: dict[int, str] | None = None,
     out_has_uninlined_images: list[bool] | None = None,
+    local_smiley_resolver: Callable[[str], Awaitable[str | None]] | None = None,
     max_inline_single_bytes: int = MAX_CARD_INLINE_SINGLE_BYTES,
     max_inline_total_bytes: int = MAX_CARD_INLINE_TOTAL_BYTES,
     max_download_single_bytes: int = MAX_FORWARD_SINGLE_IMAGE_BYTES,
@@ -1264,9 +1316,20 @@ async def process_post_html(
 
             if smiley_unique:
                 sem_sm = asyncio.Semaphore(4)
+                waf_gated_smiley_hosts: set[str] = set()
 
                 async def _smiley_worker(u: str) -> tuple[str, str | None]:
+                    if local_smiley_resolver is not None:
+                        local_uri = await local_smiley_resolver(u)
+                        if local_uri:
+                            return u, local_uri
+                    sm_host = (urlparse(u).hostname or "").lower()
+                    if sm_host and sm_host in waf_gated_smiley_hosts:
+                        return u, None
                     async with sem_sm:
+                        if sm_host and sm_host in waf_gated_smiley_hosts:
+                            return u, None
+                        sm_errs: list[str] = []
                         uri = await _fetch_image_as_data_uri(
                             session,
                             u,
@@ -1274,7 +1337,10 @@ async def process_post_html(
                             cookies=cookies,
                             same_site_hosts=same_site_hosts,
                             max_bytes=2 * 1024 * 1024,
+                            error_out=sm_errs,
                         )
+                        if uri is None and sm_host and any("WAF" in err for err in sm_errs):
+                            waf_gated_smiley_hosts.add(sm_host)
                         return u, uri
 
                 for b_start in range(0, len(smiley_unique), 4):
@@ -1375,6 +1441,9 @@ async def _stream_single_image_to_scope(
                     timeout=timeout,
                     allow_redirects=True,
                 ) as resp:
+                    if _is_waf_challenge_headers(resp.headers):
+                        last_reason = "站点开启了 WAF 人机验证拦截"
+                        break
                     if resp.status != 200:
                         last_reason = f"HTTP {resp.status}"
                         if (
@@ -1425,6 +1494,11 @@ async def _stream_single_image_to_scope(
                 if error_out is not None:
                     error_out.append(last_reason)
                 return None, 0
+            except aiohttp.ClientConnectorDNSError as dns_err:
+                if dest is not None:
+                    await asyncio.to_thread(dest.unlink, True)
+                last_reason = _format_dl_exc(dns_err)
+                break
             except Exception as e:
                 if dest is not None:
                     await asyncio.to_thread(dest.unlink, True)

@@ -775,3 +775,356 @@ async def test_s1_invite_auth_deleted_rejected_and_two_step_login_heals_403() ->
     img_reqs = [r for r in mocked2.requests if "img.stage1st.com" in r[1]]
     assert len(img_reqs) == 1
     assert "B7Y9_2f85_auth=fresh%2Bauth%2Fval%3D%3D" in img_reqs[0][2].get("Cookie", "")
+
+
+@pytest.mark.asyncio
+async def test_s1_esa_waf_challenge_auto_switches_to_official_app_api() -> None:
+    """验证当 stage1st.com 网页与移动接口开启阿里云 ESA 人机验证 (HTTP 200 + denied by http_security_level) 时：
+    1. 首次预检立即识别 WAF 状态并短路网页端，绝不重复重试或误标“不可见内容”徽章；
+    2. 自动通过官方 App 接口登录获取 sid 及同源 Cookie，正确反转义标题 HTML 实体并拉取 img.stage1st.com 配图；
+    3. 冷却期内后续请求完全跳过 stage1st.com 网页端，0 网页请求直连 app.stage1st.com；
+    4. 若 App 接口返回 blocked=True 的真实屏蔽帖，仍准确标注“作者被禁言/内容屏蔽”。
+    """
+    esa_html = (
+        '<!doctypehtml><meta charset="UTF-8"><title></title>'
+        "<script>window._waf_is_mobile=false;var acw_sc__v2='x';</script>"
+    )
+    esa_headers = {
+        "Server": "ESA",
+        "Content-Type": "text/html; charset=utf-8",
+        "X-Tengine-Error": "denied by http_security_level",
+        "Set-Cookie": "acw_tc=fake_esa_trace; Path=/",
+    }
+
+    kv_store: dict[str, object] = {}
+
+    async def kv_get(k: str, default: object = None) -> object:
+        return kv_store.get(k, default)
+
+    async def kv_set(k: str, val: object) -> None:
+        kv_store[k] = val
+
+    mocked = MockHttpRouter()
+    # 首次预拉移动端登录时即遭遇 ESA WAF -> 应立即触发短路，不再发 POST 登录也不再拉 thread 网页
+    mocked.get(
+        "https://stage1st.com/2b/api/mobile/index.php?version=4&module=login",
+        status=200,
+        body=esa_html,
+        headers=esa_headers,
+    )
+    # 官方 App 接口登录（同时下发同源 .stage1st.com 鉴权 Cookie）
+    mocked.post(
+        "https://app.stage1st.com/2b/api/app/user/login",
+        status=200,
+        payload={
+            "code": 200,
+            "success": True,
+            "data": {"uid": "578676", "sid": "app_sid_esa_ok", "username": "s1user"},
+        },
+        headers={
+            "Set-Cookie": "B7Y9_2f85_auth=app_issued_auth; domain=.stage1st.com; Path=/",
+        },
+    )
+    # 第 1 帖：普通正常帖（含 HTML 实体标题与附件图，enable_invisible_parse=False 也应正常解析）
+    mocked.post(
+        "https://app.stage1st.com/2b/api/app/thread",
+        status=200,
+        payload={
+            "code": 200,
+            "success": True,
+            "data": {
+                "tid": 2281194,
+                "fid": 6,
+                "fname": "动漫论坛",
+                "type": "讨论",
+                "subject": "【集中楼】百合&amp;泛百合讨论楼12.0",
+                "views": "727200",
+                "replies": "46529",
+                "pid": 68000001,
+                "authorid": 450789,
+            },
+        },
+    )
+    mocked.post(
+        "https://app.stage1st.com/2b/api/app/thread/page",
+        status=200,
+        payload={
+            "code": 200,
+            "success": True,
+            "data": {
+                "pageNo": 1,
+                "pageSize": 2,
+                "totalCount": 46530,
+                "list": [
+                    {
+                        "pid": 68000001,
+                        "author": "假面骑士specter",
+                        "authorid": 450789,
+                        "grouptitle": "大贤者",
+                        "dateline": 1779081830,
+                        "blocked": False,
+                        "status": 0,
+                        "message": (
+                            '主楼正常讨论内容 <img src="https://img.stage1st.com/forum/202612/01/test.png?a=sig1" />'
+                        ),
+                    }
+                ],
+            },
+        },
+    )
+    mocked.get(
+        "https://img.stage1st.com/forum/202612/01/test.png?a=sig1",
+        status=200,
+        body=PNG_1X1,
+        headers={"Content-Type": "image/png"},
+    )
+    mocked.get(
+        "https://avatar.stage1st.com/000/45/07/89_avatar_middle.jpg",
+        status=200,
+        body=PNG_1X1,
+        headers={"Content-Type": "image/png"},
+    )
+
+    # 第 2 帖：冷却期内再次请求（且该帖 blocked=True）-> 0 次 stage1st.com 网页请求，直接走 App 接口
+    mocked.post(
+        "https://app.stage1st.com/2b/api/app/thread",
+        status=200,
+        payload={
+            "code": 200,
+            "success": True,
+            "data": {"tid": 2299999, "fname": "外野", "subject": "被塞抹布帖", "pid": 70999999},
+        },
+    )
+    mocked.post(
+        "https://app.stage1st.com/2b/api/app/thread/page",
+        status=200,
+        payload={
+            "code": 200,
+            "success": True,
+            "data": {
+                "pageNo": 1,
+                "pageSize": 2,
+                "totalCount": 1,
+                "list": [
+                    {
+                        "pid": 70999999,
+                        "author": "禁言用户",
+                        "authorid": 123456,
+                        "dateline": 1796000000,
+                        "blocked": True,
+                        "status": 1,
+                        "message": "被禁言屏蔽的主楼正文",
+                    }
+                ],
+            },
+        },
+    )
+
+    link1 = ForumLink(
+        forum=ForumType.STAGE1ST,
+        tid="2281194",
+        original_url="https://stage1st.com/2b/thread-2281194-1-1.html",
+        canonical_url="https://stage1st.com/2b/thread-2281194-1-1.html",
+    )
+    link2 = ForumLink(
+        forum=ForumType.STAGE1ST,
+        tid="2299999",
+        original_url="https://stage1st.com/2b/thread-2299999-1-1.html",
+        canonical_url="https://stage1st.com/2b/thread-2299999-1-1.html",
+    )
+
+    async with aiohttp.ClientSession(middlewares=[mocked.middleware]) as sess:
+        parser = Stage1stParser(
+            sess,
+            config={
+                "enabled": True,
+                "username": "s1user",
+                "password": "s1password",
+                "enable_invisible_parse": False,
+            },
+            kv_getter=kv_get,
+            kv_setter=kv_set,
+        )
+        res1 = await parser.parse_thread(link1)
+
+        assert res1.title == "【集中楼】百合&泛百合讨论楼12.0"
+        assert res1.forum_name == "动漫论坛"
+        assert res1.category == "讨论"
+        assert res1.floor_label == "楼主 · 1L"
+        assert res1.is_main_post is True
+        assert res1.is_unblocked_invisible is False
+        assert "data:image/png;base64," in res1.content_html
+
+        # 确认第 1 次仅发了 1 次 module=login GET 探针即短路，未再请求 thread 网页或 POST 网页登录
+        s1_web_reqs_after_1 = [
+            r for r in mocked.requests if r[1].startswith("https://stage1st.com/")
+        ]
+        assert len(s1_web_reqs_after_1) == 1
+
+        # 开启不可见内容解析后请求第 2 帖（blocked=True），验证冷却期 0 网页请求且准确识别屏蔽帖徽章
+        parser.update_config(
+            {
+                "enabled": True,
+                "username": "s1user",
+                "password": "s1password",
+                "enable_invisible_parse": True,
+            }
+        )
+        res2 = await parser.parse_thread(link2, embed_images=False)
+        assert res2.is_unblocked_invisible is True
+        assert "禁言" in res2.invisible_reason or "屏蔽" in res2.invisible_reason
+
+        s1_web_reqs_after_2 = [
+            r for r in mocked.requests if r[1].startswith("https://stage1st.com/")
+        ]
+        assert len(s1_web_reqs_after_2) == 1
+
+
+@pytest.mark.asyncio
+async def test_s1_esa_waf_without_credentials_raises_clear_login_required() -> None:
+    """验证未配置账号密码且网页端触发阿里云 ESA 验证时，不重试网页也不空跑无 sid 的 App 请求，直接提示配置账号。"""
+    from core.models import ForumLoginRequiredError
+
+    esa_headers = {
+        "Server": "ESA",
+        "Content-Type": "text/html; charset=utf-8",
+        "X-Tengine-Error": "denied by http_security_level",
+    }
+    link = ForumLink(
+        forum=ForumType.STAGE1ST,
+        tid="2294225",
+        original_url="https://stage1st.com/2b/thread-2294225-1-1.html",
+        canonical_url="https://stage1st.com/2b/thread-2294225-1-1.html",
+    )
+    mocked = MockHttpRouter()
+    mocked.get(
+        "https://stage1st.com/2b/thread-2294225-1-1.html",
+        status=200,
+        body="<!doctypehtml><script>var _waf_={};</script>",
+        headers=esa_headers,
+    )
+
+    async with aiohttp.ClientSession(middlewares=[mocked.middleware]) as sess:
+        parser = Stage1stParser(sess, config={"enabled": True})
+        with pytest.raises(ForumLoginRequiredError) as exc_info:
+            await parser.parse_thread(link, embed_images=False)
+
+    assert "WAF" in str(exc_info.value) or "人机" in str(exc_info.value)
+    assert "官方 App 接口" in str(exc_info.value)
+    assert len(mocked.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_s1_kawaiidora_s1emoticon_local_smiley_cache_and_rendering(tmp_path) -> None:
+    """验证从 kawaiidora/s1emoticon 下载解压麻将脸发行包至本地数据目录后：
+    1. 已停解析的旧域名 `static.stage1st.com/image/smiley/face2017/067.png` 直接命中本地缓存转 Data URI；
+    2. App 正文中的 `[c:1]` 等麻将脸实体与 `.gif` 动图表情同样自动匹配本地缓存（增补包优先覆盖旧包）；
+    3. 全程对 `stage1st.com` 静态表情路径发起 0 次网络请求，且第二次解析直接复用磁盘缓存不再下载 zip。
+    """
+    import io
+    import zipfile
+
+    GIF_1X1 = (
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!"
+        b"\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00"
+        b"\x00\x02\x02D\x01\x00;"
+    )
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "麻将脸R5.13（含增补包）/R5.13/without prefixs & descriptions(for system & apps)/face2017/067.png",
+            PNG_1X1,
+        )
+        # 增补包将 carton2017/001 更新为 gif，即使帖子 HTML 里写了 .png 也应命中真实 gif
+        zf.writestr(
+            "麻将脸R5.13（含增补包）/R5.13增补包 ver 20231206/without prefixs & descriptions(for system & apps)/carton2017/001.gif",
+            GIF_1X1,
+        )
+        # 干扰项：非 without prefix 路径不应被导入
+        zf.writestr("face/F067-达成共识.png", b"not_a_valid_image")
+    fake_zip_bytes = zip_buf.getvalue()
+
+    test_zip_url = "https://github.com/kawaiidora/s1emoticon/releases/download/r5.13/R5.13.zip"
+    mocked = MockHttpRouter()
+    mocked.get(
+        test_zip_url,
+        status=200,
+        body=fake_zip_bytes,
+        headers={"Content-Type": "application/zip"},
+    )
+    # 模拟网页端被 ESA 拦截，走预置 app_sid 的官方 App 接口
+    mocked.get(
+        "https://stage1st.com/2b/thread-2250000-1-1.html",
+        status=200,
+        body="<script>var _waf_=1;</script>",
+        headers={"Server": "ESA", "X-Tengine-Error": "denied by http_security_level"},
+    )
+    for _ in range(2):
+        mocked.post(
+            "https://app.stage1st.com/2b/api/app/thread",
+            status=200,
+            payload={"code": 200, "data": {"tid": 2250000, "subject": "麻将脸测试", "pid": 70001}},
+        )
+        mocked.post(
+            "https://app.stage1st.com/2b/api/app/thread/page",
+            status=200,
+            payload={
+                "code": 200,
+                "data": {
+                    "list": [
+                        {
+                            "pid": 70001,
+                            "author": "坛友A",
+                            "authorid": 999,
+                            "dateline": 1796000100,
+                            "message": (
+                                '赞同 <img src="https://static.stage1st.com/image/smiley/face2017/067.png" '
+                                'smilieid="123" border="0" alt="" /> 再来一个 [c:1]'
+                            ),
+                        }
+                    ]
+                },
+            },
+        )
+        mocked.get(
+            "https://avatar.stage1st.com/000/00/09/99_avatar_middle.jpg",
+            status=200,
+            body=PNG_1X1,
+            headers={"Content-Type": "image/png"},
+        )
+
+    link = ForumLink(
+        forum=ForumType.STAGE1ST,
+        tid="2250000",
+        original_url="https://stage1st.com/2b/thread-2250000-1-1.html",
+        canonical_url="https://stage1st.com/2b/thread-2250000-1-1.html",
+    )
+
+    async with aiohttp.ClientSession(middlewares=[mocked.middleware]) as sess:
+        parser = Stage1stParser(
+            sess,
+            config={"enabled": True, "app_sid": "preset_sid_ok"},
+            data_dir=tmp_path,
+            emoticon_zip_url=test_zip_url,
+        )
+        res1 = await parser.parse_thread(link)
+        assert "data:image/png;base64," in res1.content_html
+        assert "data:image/gif;base64," in res1.content_html
+
+        # 实例化新 parser 复用同一 data_dir，不应再次请求 GitHub zip，也不请求 stage1st.com/2b/static/image/smiley
+        parser2 = Stage1stParser(
+            sess,
+            config={"enabled": True, "app_sid": "preset_sid_ok"},
+            data_dir=tmp_path,
+            emoticon_zip_url=test_zip_url,
+        )
+        parser2._mark_web_waf_blocked()
+        res2 = await parser2.parse_thread(link)
+        assert "data:image/png;base64," in res2.content_html
+        assert "data:image/gif;base64," in res2.content_html
+
+    zip_reqs = [r for r in mocked.requests if r[1] == test_zip_url]
+    assert len(zip_reqs) == 1
+    smiley_net_reqs = [r for r in mocked.requests if "/smiley/" in r[1]]
+    assert len(smiley_net_reqs) == 0

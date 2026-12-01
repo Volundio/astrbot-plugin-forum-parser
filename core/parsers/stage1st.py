@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +31,7 @@ from ..models import (
     ParsedThread,
     RateItem,
 )
+from ..s1_emoticons import S1EmoticonManager
 from ..temp_manager import TempScope
 from .base import DEFAULT_BROWSER_UA, BaseForumParser, parse_cookie_string
 
@@ -44,6 +47,7 @@ S1_APP_API_BASES = ("https://app.stage1st.com/2b/api/app",)
 S1_SAME_SITE_HOSTS = {
     "stage1st.com",
     "www.stage1st.com",
+    "app.stage1st.com",
     "static.stage1st.com",
     "img.stage1st.com",
     "avatar.stage1st.com",
@@ -75,11 +79,26 @@ WEB_LOGIN_OR_PERM_HINTS = (
 UID_IN_HREF_RE = re.compile(r"(?:space-uid-|uid=)(\d+)")
 TID_IN_HREF_RE = re.compile(r"(?:thread-(\d+)-\d+-\d+\.html|[?&]tid=(\d+))")
 PAGE_IN_THREAD_RE = re.compile(r"/thread-\d+-(\d+)-\d+\.html")
+ATTACH_BBCODE_RE = re.compile(r"\[attach\](\d{1,12})\[/attach\]", re.IGNORECASE)
+S1_BBCODE_EMOTE_RE = re.compile(r"\[([fcadgb]):([0-9]{1,4})\]", re.IGNORECASE)
+CODE_OR_PRE_SPLIT_RE = re.compile(
+    r"(<(?:code|pre)\b[^>]*>.*?</(?:code|pre)>)", re.IGNORECASE | re.DOTALL
+)
+S1_PREFIX_TO_PACK = {
+    "f": "face2017",
+    "c": "carton2017",
+    "a": "animal2017",
+    "d": "device2017",
+    "g": "goose2017",
+    "b": "bundam2017",
+}
 CHINA_TZ = timezone(timedelta(hours=8))
 
 # 针对跨境（如香港/海外直连内地阿里云源站）优化的短握手/读取超时与重试次数，避免丢包死连接傻等 15 秒
 S1_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=4, sock_connect=4, sock_read=8)
 S1_MAX_ATTEMPTS = 2
+S1_WAF_COOLDOWN_SECONDS = 600.0
+S1_WAF_ERR_REASON = "网页端已开启人机安全验证 (WAF)"
 
 
 def format_network_exc(exc: BaseException) -> str:
@@ -175,6 +194,51 @@ def _has_valid_s1_auth_cookie(cookies: dict[str, str]) -> bool:
     )
 
 
+def _merge_s1_cookies_safely(
+    target: dict[str, str],
+    incoming: dict[str, str],
+    deleted: set[str] | None = None,
+) -> None:
+    """安全合并 Stage1st Cookie，防止未登录响应下发的新 `*_saltkey` 覆盖已配对的鉴权 `*_saltkey` 导致 `*_auth` 解密失效。"""
+    if deleted:
+        for dk in deleted:
+            target.pop(dk, None)
+    cleaned_in = _clean_s1_cookies(incoming)
+    if not cleaned_in:
+        return
+    target_has_auth = _has_valid_s1_auth_cookie(target)
+    incoming_has_auth = _has_valid_s1_auth_cookie(cleaned_in)
+    for k, v in cleaned_in.items():
+        if (
+            target_has_auth
+            and not incoming_has_auth
+            and k.lower().endswith("_saltkey")
+            and k in target
+        ):
+            continue
+        target[k] = v
+
+
+def _is_s1_waf_challenge(headers: Any, body_text: str = "") -> bool:
+    """识别 Stage1st 网页端阿里云 ESA / Tengine 人机验证响应（不执行或绕过任何挑战，仅做状态判定）。"""
+    if headers:
+        tengine_err = str(headers.get("X-Tengine-Error") or "").lower()
+        if "denied by http_security_level" in tengine_err:
+            return True
+        server_hdr = str(headers.get("Server") or "").strip().upper()
+        if (
+            server_hdr == "ESA"
+            and body_text
+            and "postlist" not in body_text
+            and "messagetext" not in body_text
+            and "login_succeed" not in body_text
+            and "Variables" not in body_text
+            and ("_waf_" in body_text or "acw_sc__v2" in body_text)
+        ):
+            return True
+    return False
+
+
 def _extract_response_cookies(resp: aiohttp.ClientResponse) -> tuple[dict[str, str], set[str]]:
     """从 Set-Cookie 头提取有效 Cookie 键值对与显式清除列表。"""
     added: dict[str, str] = {}
@@ -231,6 +295,35 @@ def format_timestamp_cn(ts: int | float | str | None) -> str:
         return str(ts)
 
 
+def _preprocess_s1_app_html(raw_html: str) -> str:
+    """规范化 S1 官方 App 接口正文中的残留 `[attach]` 标签与 `[f:067]` 麻将脸实体（跳过代码块）。"""
+    if not raw_html or "[" not in raw_html:
+        return raw_html
+
+    def _replace_emote(m: re.Match[str]) -> str:
+        prefix = m.group(1).lower()
+        code_raw = m.group(2)
+        pack = S1_PREFIX_TO_PACK.get(prefix)
+        if not pack:
+            return m.group(0)
+        padded = f"{int(code_raw):03d}" if len(code_raw) <= 3 else code_raw
+        return (
+            f'<img src="{S1_WEB_BASE}static/image/smiley/{pack}/{padded}.png" '
+            f'smilieid="{prefix}_{padded}" alt="{prefix}:{padded}" />'
+        )
+
+    parts = CODE_OR_PRE_SPLIT_RE.split(raw_html)
+    out: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(seg)
+            continue
+        seg = ATTACH_BBCODE_RE.sub(r'<span class="forum-emote">[附件 #\1]</span>', seg)
+        seg = S1_BBCODE_EMOTE_RE.sub(_replace_emote, seg)
+        out.append(seg)
+    return "".join(out)
+
+
 class Stage1stParser(BaseForumParser):
     """Stage1st (S1) 论坛主楼解析器。
 
@@ -248,15 +341,52 @@ class Stage1stParser(BaseForumParser):
         self,
         session: aiohttp.ClientSession,
         config: dict[str, Any] | None = None,
+        *,
+        data_dir: Path | None = None,
+        emoticon_zip_url: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(session, **kwargs)
         self.cfg: dict[str, Any] = config or {}
         self._mem_app_sid: str = ""
         self._mem_web_cookies: dict[str, str] = {}
+        self._mem_app_cookies: dict[str, str] = {}
+        self._last_app_login_err: str = ""
+        self._web_waf_blocked_until: float = 0.0
+        self._emoticon_mgr = (
+            S1EmoticonManager(data_dir, zip_url=emoticon_zip_url)
+            if emoticon_zip_url
+            else S1EmoticonManager(data_dir)
+        )
+
+    async def _resolve_local_smiley(self, url: str) -> str | None:
+        return await self._emoticon_mgr.resolve_smiley_data_uri(url, self.session)
 
     def update_config(self, config: dict[str, Any] | None) -> None:
-        self.cfg = config or {}
+        new_cfg = config or {}
+        if str(new_cfg.get("cookie") or "").strip() != str(self.cfg.get("cookie") or "").strip():
+            self._web_waf_blocked_until = 0.0
+        self.cfg = new_cfg
+
+    def _mark_web_waf_blocked(self) -> None:
+        now = time.monotonic()
+        was_active = now < self._web_waf_blocked_until
+        self._web_waf_blocked_until = now + S1_WAF_COOLDOWN_SECONDS
+        if not was_active:
+            logger.info(
+                "Stage1st 网页端当前开启了人机安全验证 (WAF)，已自动切换为使用官方 App 接口解析。"
+            )
+
+    def _should_skip_web_due_to_waf(self, manual_cookie: str = "") -> bool:
+        if manual_cookie:
+            return False
+        return time.monotonic() < self._web_waf_blocked_until
+
+    def _get_effective_media_cookies(self, web_cookies: dict[str, str]) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        _merge_s1_cookies_safely(merged, self._mem_app_cookies)
+        _merge_s1_cookies_safely(merged, web_cookies)
+        return _clean_s1_cookies(merged)
 
     @property
     def _username(self) -> str:
@@ -325,11 +455,15 @@ class Stage1stParser(BaseForumParser):
                 headers={"User-Agent": DEFAULT_BROWSER_UA, "Referer": S1_WEB_BASE},
                 timeout=S1_REQUEST_TIMEOUT,
             ) as init_resp:
+                init_text = await init_resp.text(errors="replace")
+                if _is_s1_waf_challenge(init_resp.headers, init_text):
+                    self._mark_web_waf_blocked()
+                    return {}
                 added_i, _ = _extract_response_cookies(init_resp)
                 init_cookies.update(added_i)
                 if init_resp.status == 200:
                     with contextlib.suppress(Exception):
-                        init_json = await init_resp.json(content_type=None)
+                        init_json = json.loads(init_text)
                         if isinstance(init_json, dict):
                             vars_obj = init_json.get("Variables")
                             if isinstance(vars_obj, dict):
@@ -368,12 +502,14 @@ class Stage1stParser(BaseForumParser):
                     headers=req_headers,
                     timeout=S1_REQUEST_TIMEOUT,
                 ) as resp:
+                    body_text = await resp.text(errors="replace")
+                    if _is_s1_waf_challenge(resp.headers, body_text):
+                        self._mark_web_waf_blocked()
+                        return {}
                     post_cookies, deleted_keys = _extract_response_cookies(resp)
                     cookies = {k: v for k, v in init_cookies.items() if k not in deleted_keys}
                     cookies.update(post_cookies)
                     cookies = _clean_s1_cookies(cookies)
-
-                    body_text = await resp.text(errors="replace")
                     if cookies and (
                         _has_valid_s1_auth_cookie(cookies)
                         or (
@@ -412,6 +548,15 @@ class Stage1stParser(BaseForumParser):
         logger.warning(f"Stage1st 网页登录请求失败: {last_err}")
         return {}
 
+    async def _has_cached_or_manual_app_sid(self) -> bool:
+        if self._mem_app_sid:
+            return True
+        saved_user = await self.get_state(self.KV_APP_USER, "")
+        saved_sid = await self.get_state(self.KV_APP_SID, "")
+        if saved_sid and (not self._username or saved_user == self._username):
+            return True
+        return bool(str(self.cfg.get("app_sid") or "").strip())
+
     async def _get_app_sid(self, *, force_relogin: bool = False) -> str:
         """获取 Stage1st 官方 App 接口的会话凭证 sid。"""
         if not force_relogin:
@@ -438,7 +583,8 @@ class Stage1stParser(BaseForumParser):
         return await self._login_app_api()
 
     async def _login_app_api(self) -> str:
-        """参考脚本 419494 调用 POST /user/login 获取 App 接口 sid。"""
+        """参考脚本 419494 调用 POST /user/login 获取 App 接口 sid，并捕获同源 `.stage1st.com` Cookie。"""
+        self._last_app_login_err = ""
         form: dict[str, str] = {
             "username": self._username,
             "password": self._password,
@@ -451,6 +597,8 @@ class Stage1stParser(BaseForumParser):
             "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
             "User-Agent": DEFAULT_BROWSER_UA,
         }
+        if self._mem_app_cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._mem_app_cookies.items())
         last_err: str = ""
 
         for api_base in S1_APP_API_BASES:
@@ -465,16 +613,38 @@ class Stage1stParser(BaseForumParser):
                         headers=req_headers,
                         timeout=S1_REQUEST_TIMEOUT,
                     ) as resp:
+                        added_ck, deleted_ck = _extract_response_cookies(resp)
+                        _merge_s1_cookies_safely(self._mem_app_cookies, added_ck, deleted_ck)
                         if resp.status != 200:
                             last_err = f"HTTP {resp.status}"
                             continue
                         payload = await resp.json(content_type=None)
+                        if not isinstance(payload, dict):
+                            last_err = "响应格式非预期 JSON"
+                            continue
                         code = str(payload.get("code") or "")
-                        sid = (payload.get("data") or {}).get("sid")
-                        if code and not code.startswith("50") and sid:
+                        data_obj = payload.get("data")
+                        sid = data_obj.get("sid") if isinstance(data_obj, dict) else None
+                        if (
+                            payload.get("success") is not False
+                            and code
+                            and not code.startswith("50")
+                            and sid
+                        ):
                             self._mem_app_sid = str(sid)
                             await self.set_state(self.KV_APP_USER, self._username)
                             await self.set_state(self.KV_APP_SID, self._mem_app_sid)
+                            if (
+                                _has_valid_s1_auth_cookie(self._mem_app_cookies)
+                                and not str(self.cfg.get("cookie") or "").strip()
+                            ):
+                                _merge_s1_cookies_safely(
+                                    self._mem_web_cookies, self._mem_app_cookies
+                                )
+                                await self.set_state(self.KV_WEB_USER, self._username)
+                                await self.set_state(
+                                    self.KV_WEB_COOKIES, dict(self._mem_web_cookies)
+                                )
                             logger.info("Stage1st 官方 App 接口登录成功，已缓存 sid。")
                             return self._mem_app_sid
                         last_err = str(payload.get("message") or f"code={code}")
@@ -487,7 +657,8 @@ class Stage1stParser(BaseForumParser):
                         )
                         continue
 
-        logger.warning(f"Stage1st 官方 App 接口登录失败: {last_err}")
+        self._last_app_login_err = last_err or "未知错误"
+        logger.warning(f"Stage1st 官方 App 接口登录失败: {self._last_app_login_err}")
         return ""
 
     async def _post_app_endpoint(
@@ -511,6 +682,8 @@ class Stage1stParser(BaseForumParser):
         }
         if sid:
             headers["authorization"] = sid
+        if self._mem_app_cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._mem_app_cookies.items())
 
         last_err = ""
         clean_route = route.lstrip("/")
@@ -526,6 +699,8 @@ class Stage1stParser(BaseForumParser):
                         headers=req_headers,
                         timeout=S1_REQUEST_TIMEOUT,
                     ) as resp:
+                        added_ck, deleted_ck = _extract_response_cookies(resp)
+                        _merge_s1_cookies_safely(self._mem_app_cookies, added_ck, deleted_ck)
                         if resp.status != 200:
                             last_err = f"HTTP {resp.status}"
                             continue
@@ -571,7 +746,14 @@ class Stage1stParser(BaseForumParser):
 
         target_desc = f"tid={tid}, pid={target_pid}" if target_pid else f"tid={tid}"
         logger.info(f"Stage1st 正在通过官方 App 接口获取帖子内容 ({target_desc})...")
+        had_cached_sid = await self._has_cached_or_manual_app_sid()
         sid = await self._get_app_sid(force_relogin=False)
+        freshly_logged_in = not had_cached_sid
+        if not sid:
+            if self._last_app_login_err:
+                return None, None, f"App 接口登录失败（{self._last_app_login_err}）"
+            return None, None, "未配置 Stage1st 账号密码或 app_sid"
+
         last_err = ""
         init_page = max(1, page_hint) if target_pid else 1
         req_page_size = "40" if target_pid else "2"
@@ -587,15 +769,19 @@ class Stage1stParser(BaseForumParser):
             )
             last_err = err_2 or err_1
 
-            if (invalid_1 or invalid_2) and attempt == 0:
-                logger.info("Stage1st App sid 失效或为空，尝试自动登录刷新 sid...")
+            if (invalid_1 or invalid_2) and attempt == 0 and not freshly_logged_in:
+                logger.info("Stage1st App sid 已过期或失效，尝试自动登录刷新 sid...")
                 self._mem_app_sid = ""
                 await self.set_state(self.KV_APP_SID, "")
                 new_sid = await self._get_app_sid(force_relogin=True)
+                freshly_logged_in = True
                 if new_sid:
                     sid = new_sid
                     continue
-                last_err = "App 接口登录获取 sid 失败"
+                if self._last_app_login_err:
+                    last_err = f"App 接口登录失败（{self._last_app_login_err}）"
+                else:
+                    last_err = last_err or "App 接口登录凭证已失效"
                 break
 
             post_list = (page_data or {}).get("list") if isinstance(page_data, dict) else None
@@ -603,12 +789,15 @@ class Stage1stParser(BaseForumParser):
 
             if target_pid:
                 if isinstance(post_list, list):
-                    for p in post_list:
+                    for idx, p in enumerate(post_list):
                         if isinstance(p, dict) and str(p.get("pid") or "") == target_pid:
-                            matched_post = p
+                            matched_post = dict(p)
+                            matched_post.setdefault(
+                                "_computed_floor", (init_page - 1) * 40 + idx + 1
+                            )
                             break
 
-                # 若网页端重定向前超时导致未拿到准确页码 (init_page==1)，在合理页数范围内继续检索该 pid
+                # 若网页端重定向前超时或被 WAF 拦截导致未拿到准确页码 (init_page==1)，在合理页数范围内继续检索该 pid
                 if matched_post is None and isinstance(page_data, dict):
                     try:
                         total_cnt = int(page_data.get("totalCount") or 0)
@@ -616,7 +805,7 @@ class Stage1stParser(BaseForumParser):
                         total_cnt = 0
                     total_pages = (total_cnt + 39) // 40
                     scan_pages = [
-                        p_no for p_no in range(1, min(6, total_pages + 1)) if p_no != init_page
+                        p_no for p_no in range(1, min(8, total_pages + 1)) if p_no != init_page
                     ]
                     for p_no in scan_pages:
                         extra_page, _, extra_err = await self._post_app_endpoint(
@@ -630,9 +819,12 @@ class Stage1stParser(BaseForumParser):
                             extra_page.get("list") if isinstance(extra_page, dict) else None
                         )
                         if isinstance(extra_list, list):
-                            for p in extra_list:
+                            for idx, p in enumerate(extra_list):
                                 if isinstance(p, dict) and str(p.get("pid") or "") == target_pid:
-                                    matched_post = p
+                                    matched_post = dict(p)
+                                    matched_post.setdefault(
+                                        "_computed_floor", (p_no - 1) * 40 + idx + 1
+                                    )
                                     break
                         if matched_post is not None:
                             break
@@ -647,12 +839,16 @@ class Stage1stParser(BaseForumParser):
 
             if isinstance(post_list, list) and post_list:
                 op_pid = (thread_info or {}).get("pid")
-                for p in post_list:
-                    if not isinstance(p, dict):
-                        continue
-                    if p.get("position") == 1 or (op_pid and str(p.get("pid")) == str(op_pid)):
-                        matched_post = p
-                        break
+                if op_pid:
+                    for p in post_list:
+                        if isinstance(p, dict) and str(p.get("pid")) == str(op_pid):
+                            matched_post = p
+                            break
+                if matched_post is None:
+                    for p in post_list:
+                        if isinstance(p, dict) and p.get("position") == 1:
+                            matched_post = p
+                            break
                 if matched_post is None and isinstance(post_list[0], dict):
                     matched_post = post_list[0]
 
@@ -711,18 +907,27 @@ class Stage1stParser(BaseForumParser):
                     if r_page > 1 or not pid:
                         resolved_page = r_page
 
-                    added_ck, _ = _extract_response_cookies(resp)
-                    if added_ck:
-                        cookies.update(added_ck)
+                    raw_bytes = (
+                        await read_response_bounded(resp)
+                        if resp.status == 200
+                        or "ESA" in str(resp.headers.get("Server") or "").upper()
+                        else b""
+                    )
+                    decoded_text = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
+                    if _is_s1_waf_challenge(resp.headers, decoded_text):
+                        self._mark_web_waf_blocked()
+                        return None, S1_WAF_ERR_REASON, resolved_tid, resolved_page
+
+                    added_ck, deleted_ck = _extract_response_cookies(resp)
+                    _merge_s1_cookies_safely(cookies, added_ck, deleted_ck)
 
                     if resp.status != 200:
                         last_err = f"HTTP {resp.status}"
                         if resp.status >= 500 and attempt + 1 < S1_MAX_ATTEMPTS:
                             continue
                         break
-                    raw_bytes = await read_response_bounded(resp)
                     return (
-                        raw_bytes.decode("utf-8", errors="replace"),
+                        decoded_text,
                         "",
                         resolved_tid,
                         resolved_page,
@@ -1026,16 +1231,34 @@ class Stage1stParser(BaseForumParser):
         did_fresh_web_login = False
 
         web_cookies = await self._get_web_cookies()
-        if not web_cookies and self._has_credentials():
-            web_cookies = await self._login_web_session()
-            did_fresh_web_login = True
+        can_short_circuit_web = bool(tid or not target_pid)
 
-        html_text, web_err, resolved_tid, resolved_page = await self._fetch_web_page(
-            tid,
-            web_cookies,
-            pid=target_pid,
-            page=link.page,
-        )
+        if self._should_skip_web_due_to_waf(manual_cookie_cfg) and can_short_circuit_web:
+            html_text = None
+            web_err = S1_WAF_ERR_REASON
+            resolved_tid = tid
+            resolved_page = max(1, link.page)
+        else:
+            if (
+                not web_cookies
+                and self._has_credentials()
+                and not self._should_skip_web_due_to_waf(manual_cookie_cfg)
+            ):
+                web_cookies = await self._login_web_session()
+                did_fresh_web_login = True
+
+            if self._should_skip_web_due_to_waf(manual_cookie_cfg) and can_short_circuit_web:
+                html_text = None
+                web_err = S1_WAF_ERR_REASON
+                resolved_tid = tid
+                resolved_page = max(1, link.page)
+            else:
+                html_text, web_err, resolved_tid, resolved_page = await self._fetch_web_page(
+                    tid,
+                    web_cookies,
+                    pid=target_pid,
+                    page=link.page,
+                )
         if resolved_tid:
             tid = resolved_tid
 
@@ -1093,7 +1316,9 @@ class Stage1stParser(BaseForumParser):
         else:
             canonical_url = f"{S1_WEB_BASE}thread-{tid}-1-1.html"
 
+        is_web_waf_blocked = web_err == S1_WAF_ERR_REASON
         is_web_network_failure = html_text is None
+        is_web_unavailable = is_web_network_failure or is_web_waf_blocked
         need_app_unblock = target_post_div is None or bool(block_reason)
         is_unblocked_invisible = False
         invisible_reason = ""
@@ -1142,11 +1367,17 @@ class Stage1stParser(BaseForumParser):
             rate_summary = details["rate_summary"]
             rates = details["rates"]
 
-        # 当目标楼层不可见（审核中 / 禁言屏蔽 / 权限限制）或网页端请求超时时，调用 S1 官方 App API 解锁/兜底
+        # 当目标楼层不可见（审核中 / 禁言屏蔽 / 权限限制）或网页端不可用（超时 / WAF 人机验证拦截）时，调用 S1 官方 App API
         if need_app_unblock:
-            if not self._enable_invisible_parse and not is_web_network_failure:
+            if not self._enable_invisible_parse and not is_web_unavailable:
                 raise ForumParseError(
                     f"Stage1st 帖子内容当前不可见（{block_reason or '受限'}），且未开启不可见内容解析。"
+                )
+
+            if not tid and is_web_waf_blocked:
+                raise ForumParseError(
+                    "Stage1st 网页端当前开启了人机安全验证 (WAF)，无法通过网页跳转反查不含 tid/ptid 的纯楼层链接；"
+                    "请改发包含 tid/ptid 的帖子链接，或在插件设置中填入有效网页 Cookie。"
                 )
 
             app_thread, app_post, app_err = await self._fetch_via_app_api(
@@ -1154,15 +1385,34 @@ class Stage1stParser(BaseForumParser):
                 target_pid=target_pid,
                 page_hint=resolved_page,
             )
-            if app_post and app_post.get("message"):
-                raw_post_html = str(app_post.get("message") or "")
-                parsed_pid = str(app_post.get("pid") or parsed_pid)
-                app_pos = app_post.get("position")
-                if app_pos is not None and str(app_pos).isdigit():
-                    raw_floor_txt = f"{int(app_pos)}#"
+            if app_post is not None and app_post.get("message") is not None:
+                raw_status = app_post.get("status")
+                status_int = (
+                    int(raw_status)
+                    if isinstance(raw_status, int | str) and str(raw_status).isdigit()
+                    else 0
+                )
+                app_post_is_blocked = bool(app_post.get("blocked")) or ((status_int & 1) == 1)
+                if not self._enable_invisible_parse and app_post_is_blocked:
+                    raise ForumParseError("Stage1st 帖子内容当前被屏蔽，且未开启不可见内容解析。")
 
-                # 若仅因网页网络超时走 App 兜底成功，不误标“不可见内容”徽章；仅在网页确有屏蔽/审核提示时标注
-                if not is_web_network_failure:
+                raw_post_html = _preprocess_s1_app_html(str(app_post.get("message") or ""))
+                parsed_pid = str(app_post.get("pid") or parsed_pid)
+                op_pid = str((app_thread or {}).get("pid") or "")
+                app_pos = app_post.get("position")
+
+                if not target_pid:
+                    raw_floor_txt = raw_floor_txt or "1#"
+                elif op_pid and parsed_pid and parsed_pid == op_pid:
+                    raw_floor_txt = "1#"
+                elif not raw_floor_txt:
+                    if app_pos is not None and str(app_pos).isdigit() and int(app_pos) > 0:
+                        raw_floor_txt = f"{int(app_pos)}#"
+                    elif app_post.get("_computed_floor"):
+                        raw_floor_txt = f"{int(app_post['_computed_floor'])}#"
+
+                # 若因网页网络超时或 WAF 拦截而走官方 App 接口，仅在帖子确属屏蔽状态时标注“不可见内容”徽章
+                if not is_web_unavailable:
                     is_unblocked_invisible = True
                     if "审核" in (block_reason or ""):
                         invisible_reason = "内容审核中"
@@ -1170,11 +1420,17 @@ class Stage1stParser(BaseForumParser):
                         invisible_reason = "作者被禁言/内容屏蔽"
                     else:
                         invisible_reason = block_reason or "不可见/受限内容"
+                elif app_post_is_blocked:
+                    is_unblocked_invisible = True
+                    invisible_reason = "作者被禁言/内容屏蔽"
 
                 if app_thread:
-                    title = title or str(app_thread.get("subject") or "")
-                    forum_name = forum_name or str(app_thread.get("fname") or "")
-                    category = category or str(app_thread.get("type") or "")
+                    app_subj = html.unescape(str(app_thread.get("subject") or "")).strip()
+                    app_fname = html.unescape(str(app_thread.get("fname") or "")).strip()
+                    app_cat = html.unescape(str(app_thread.get("type") or "")).strip()
+                    title = title or app_subj
+                    forum_name = forum_name or app_fname
+                    category = category or app_cat
                     if views is None and app_thread.get("views") is not None:
                         try:
                             views = int(app_thread["views"])
@@ -1187,12 +1443,19 @@ class Stage1stParser(BaseForumParser):
                             pass
                     op_uid = str(app_thread.get("authorid") or "")
                     post_uid = str(app_post.get("authorid") or "")
-                    if op_uid and post_uid and op_uid == post_uid and str(app_pos) != "1":
+                    if (
+                        op_uid
+                        and post_uid
+                        and op_uid == post_uid
+                        and raw_floor_txt not in {"1#", "楼主"}
+                    ):
                         is_op_reply = True
 
-                author = str(app_post.get("author") or author or "未知作者")
+                app_author = html.unescape(str(app_post.get("author") or "")).strip()
+                app_group = html.unescape(str(app_post.get("grouptitle") or "")).strip()
+                author = app_author or author or "未知作者"
                 author_id = str(app_post.get("authorid") or author_id or "")
-                author_group = str(app_post.get("grouptitle") or author_group or "")
+                author_group = app_group or author_group or ""
                 created_at = format_timestamp_cn(app_post.get("dateline")) or created_at
                 app_av = str(app_post.get("avatarurl") or "").strip()
                 if app_av.startswith("http"):
@@ -1201,6 +1464,10 @@ class Stage1stParser(BaseForumParser):
                     author_avatar = build_s1_avatar_url(author_id)
             else:
                 if not self._has_credentials() and not str(self.cfg.get("app_sid") or "").strip():
+                    if is_web_waf_blocked:
+                        raise ForumLoginRequiredError(
+                            "Stage1st 网页端当前已开启阿里云人机安全验证 (WAF)，请在插件设置中配置 Stage1st 账号密码（或 app_sid），以便通过官方 App 接口解析帖子。"
+                        )
                     raise ForumLoginRequiredError(
                         f"Stage1st 帖子不可见（{block_reason or '审核中/需要权限'}），请在插件设置中配置 Stage1st 账号密码以通过 App 接口解锁。"
                     )
@@ -1238,12 +1505,13 @@ class Stage1stParser(BaseForumParser):
         if max_download_total_bytes is not None:
             size_kwargs["max_download_total_bytes"] = max_download_total_bytes
 
+        media_cookies = self._get_effective_media_cookies(web_cookies)
         clean_html, is_truncated, char_count, omitted_imgs = await process_post_html(
             raw_post_html,
             base_url=S1_WEB_BASE,
             referer=canonical_url,
             session=self.session,
-            cookies=web_cookies,
+            cookies=media_cookies,
             same_site_hosts=S1_SAME_SITE_HOSTS,
             embed_images=embed_images,
             prefetch_data_uri=prefetch_data_uri,
@@ -1255,6 +1523,7 @@ class Stage1stParser(BaseForumParser):
             rehost_oversize_fn=rehost_oversize_fn,
             out_downloaded_files=pre_downloaded_files,
             out_has_uninlined_images=uninlined_flags,
+            local_smiley_resolver=self._resolve_local_smiley,
             **size_kwargs,
         )
 
@@ -1263,15 +1532,29 @@ class Stage1stParser(BaseForumParser):
             uninlined_flags
             and embed_images
             and prefetch_data_uri
-            and not did_fresh_web_login
             and not manual_cookie_cfg
             and self._has_credentials()
             and ("stage1st.com" in raw_post_html or "saraba1st.com" in raw_post_html)
         ):
-            fresh_cookies = await self._login_web_session()
-            did_fresh_web_login = True
-            if fresh_cookies:
-                web_cookies = fresh_cookies
+            refreshed_media_cookies: dict[str, str] = {}
+            if (
+                not is_web_waf_blocked
+                and not self._should_skip_web_due_to_waf()
+                and not did_fresh_web_login
+            ):
+                fresh_cookies = await self._login_web_session()
+                did_fresh_web_login = True
+                if fresh_cookies:
+                    web_cookies = fresh_cookies
+                    refreshed_media_cookies = self._get_effective_media_cookies(web_cookies)
+            elif not self._mem_app_cookies:
+                await self._login_app_api()
+                cand_cookies = self._get_effective_media_cookies(web_cookies)
+                if cand_cookies != media_cookies:
+                    refreshed_media_cookies = cand_cookies
+
+            if refreshed_media_cookies:
+                media_cookies = refreshed_media_cookies
                 post_image_urls.clear()
                 pre_downloaded_files.clear()
                 uninlined_flags.clear()
@@ -1280,7 +1563,7 @@ class Stage1stParser(BaseForumParser):
                     base_url=S1_WEB_BASE,
                     referer=canonical_url,
                     session=self.session,
-                    cookies=web_cookies,
+                    cookies=media_cookies,
                     same_site_hosts=S1_SAME_SITE_HOSTS,
                     embed_images=embed_images,
                     prefetch_data_uri=prefetch_data_uri,
@@ -1292,6 +1575,7 @@ class Stage1stParser(BaseForumParser):
                     rehost_oversize_fn=rehost_oversize_fn,
                     out_downloaded_files=pre_downloaded_files,
                     out_has_uninlined_images=uninlined_flags,
+                    local_smiley_resolver=self._resolve_local_smiley,
                     **size_kwargs,
                 )
 
@@ -1341,5 +1625,6 @@ class Stage1stParser(BaseForumParser):
 
     async def get_media_auth_context(self) -> tuple[dict[str, str] | None, set[str]]:
         """返回用于拉取帖子附件图片的登录 Cookie 与同源域名白名单。"""
-        cookies = await self._get_web_cookies()
-        return (cookies or None), S1_SAME_SITE_HOSTS
+        web_ck = await self._get_web_cookies()
+        merged = self._get_effective_media_cookies(web_ck)
+        return (merged or None), S1_SAME_SITE_HOSTS

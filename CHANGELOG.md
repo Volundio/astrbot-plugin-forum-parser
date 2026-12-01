@@ -2,6 +2,16 @@
 
 All notable changes to `astrbot_plugin_forum_parser` will be documented in this file.
 
+## [v0.4.2] - 2026-12-01
+
+### Fixed
+- **修复 Stage1st 主站接入阿里云 ESA 人机验证后解析持续失败的问题**：
+  - 精准识别 `stage1st.com` 网页端与 `api/mobile` 返回的阿里云 ESA / Tengine 安全拦截页（`HTTP 200` + `X-Tengine-Error: denied by http_security_level`），首次命中后立即短路网页请求并维护 10 分钟冷却缓存，无感切换至无验证的 **Stage1st 官方 App 接口（`app.stage1st.com/2b/api/app`）** 解析，消除无效重试超时与普通帖被误标“不可见内容”徽章的问题。
+  - 修复 App 接口首次登录失败时重复发起二次登录及吞没真实错误原因的问题；新增从官方 App 登录响应提取并保护 `.stage1st.com` 同源 Cookie（防止未登录响应下发的新 `saltkey` 覆盖已配对的鉴权 `saltkey` 导致 `*_auth` 失效），并对 `ClientSession` 启用 `DummyCookieJar` 隔离请求间 Cookie 串扰。
+  - 修复官方 App 接口标题、版块与作者字段未做 HTML 实体反转义（如 `&amp;`）以及空正文主题（“如题”帖）解析报错的问题；保留手动填写浏览器 `stage1st.cookie` 优先走网页端（含鹅评）、过期自动无缝回退官方 App 接口的能力。
+- **修复 `static.stage1st.com` 停解析导致 Stage1st 麻将脸表情裂图的问题（集成 `kawaiidora/s1emoticon` 本地缓存）**：
+  - 新增 `core/s1_emoticons.py` 模块：首次解析含麻将脸表情的帖子时，自动从社区仓库 [`kawaiidora/s1emoticon`](https://github.com/kawaiidora/s1emoticon) 下载最新发行包（含增补包）安全校验解压至插件专属数据目录 `s1_emoticons/` 持久化复用，渲染时零网络请求直接读取本地 PNG/GIF 转内嵌 Data URI（同时支持旧 `static.stage1st.com` 路径与 `[f:067]` 等实体代号）。
+
 ## [v0.4.1] - 2026-11-18
 
 ### Fixed

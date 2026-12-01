@@ -314,7 +314,7 @@
       "username": {
         "type": "string",
         "description": "Stage1st 账号用户名",
-        "hint": "配置账号密码后，可自动维持网页登录态并调用 S1 官方 App 接口解锁审核中/禁言不可见内容。",
+        "hint": "强烈建议填写账号与密码：当 Stage1st 网页端开启阿里云人机安全验证 (WAF) 时，将自动切换至无验证的官方 App 接口（app.stage1st.com）解析帖子及不可见内容，并自动从 kawaiidora/s1emoticon 缓存麻将脸表情包。",
         "default": ""
       },
       "password": {
@@ -363,8 +363,8 @@
       },
       "cookie": {
         "type": "text",
-        "description": "Stage1st 网页 Cookie（可选兜底）",
-        "hint": "若已配置账号密码则会自动登录，一般无需手动填写。",
+        "description": "Stage1st 网页 Cookie（可选优先）",
+        "hint": "可选。可在浏览器手动通过 S1 网页验证后粘贴完整 Cookie（含 acw_sc__v2 等）以获取网页端独有的鹅评表；一旦网页验证凭据过期，将自动无缝降级回官方 App 接口解析。",
         "default": "",
         "secret": true
       },

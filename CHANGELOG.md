@@ -2,13 +2,6 @@
 
 All notable changes to `astrbot_plugin_forum_parser` will be documented in this file.
 
-## [v0.4.3] - 2026-12-01
-
-### Fixed
-- **自动监听触发一致性与冷却回滚优化**：
-  - 对齐 `ForumAutoLinkFilter` 唤醒预筛与 `on_forum_link_message` 的各站点 `enabled` 开关，并在预筛阶段将已提取的 `ForumLink` 缓存至消息事件 `extra`，防止同管线前置插件修改消息文本导致后续链接提取为空而静默退出。
-  - 自动解析失败时立即回滚该帖的 `cooldown_seconds` 冷却锁，确保补填账号密码或网络恢复后重发同一链接能立刻触发解析；同时在冷却跳过时输出明确 `INFO` 日志，并在填写了 S1 账号但误关 `stage1st.enabled` 时输出显式 `WARN` 提醒。
-
 ## [v0.4.2] - 2026-12-01
 
 ### Fixed

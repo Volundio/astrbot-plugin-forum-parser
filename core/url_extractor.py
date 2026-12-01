@@ -490,10 +490,6 @@ class CooldownTracker:
     def clear(self) -> None:
         self._records.clear()
 
-    def unmark(self, session_id: str, forum: ForumType, tid: str) -> None:
-        """移除单条冷却记录（用于解析失败时回滚冷却，允许修改配置后立即重发重试）。"""
-        self._records.pop((session_id, forum.value, tid), None)
-
     def check_and_mark(
         self,
         session_id: str,

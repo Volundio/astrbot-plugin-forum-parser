@@ -57,7 +57,6 @@ else:
 
 MANUAL_CMD_NAMES = ("forum_parse", "解析帖子", "帖子解析")
 EXTRA_TEMP_SCOPES_KEY = "_forum_parser_temp_scopes"
-EXTRA_PREMATCHED_LINKS_KEY = "_forum_parser_prematched_links"
 GC_INTERVAL_SECONDS = 60.0
 
 
@@ -141,41 +140,20 @@ class ForumAutoLinkFilter(filter.CustomFilter):
                 return False
 
             platform_name = _get_event_platform(event)
-            enable_s1 = True
-            enable_nga = True
-            allow_alias = True
-            parse_cards = True
-            if isinstance(cfg, dict):
-                if isinstance(cfg.get("stage1st"), dict):
-                    enable_s1 = bool(cfg["stage1st"].get("enabled", True))
-                if isinstance(cfg.get("nga"), dict):
-                    enable_nga = bool(cfg["nga"].get("enabled", True))
-                if isinstance(cfg.get("parse_options"), dict):
-                    allow_alias = bool(cfg["parse_options"].get("allow_alias_domains", True))
-                    parse_cards = bool(cfg["parse_options"].get("parse_share_cards", True))
-
             # Bangumi 解析严格限定仅在 QQ OneBot (aiocqhttp) 平台生效，Telegram 等其他平台不触发
             enable_bgm = platform_name == "aiocqhttp"
             if enable_bgm and isinstance(cfg, dict) and isinstance(cfg.get("bangumi"), dict):
                 enable_bgm = bool(cfg["bangumi"].get("enabled", True))
 
-            if not enable_s1 and not enable_nga and not enable_bgm:
-                return False
-
             links = extract_forum_links_from_event(
                 event,
-                allow_alias_domains=allow_alias,
-                parse_share_cards=parse_cards,
-                enable_s1=enable_s1,
-                enable_nga=enable_nga,
+                allow_alias_domains=True,
+                parse_share_cards=True,
+                enable_s1=True,
+                enable_nga=True,
                 enable_bangumi=enable_bgm,
             )
-            if links:
-                set_extra = getattr(event, "set_extra", None)
-                if callable(set_extra):
-                    set_extra(EXTRA_PREMATCHED_LINKS_KEY, links)
-                return True
-            return False
+            return len(links) > 0
         except Exception:
             return False
 
@@ -293,21 +271,16 @@ class ForumParserPlugin(Star):
             self._renderer = None
             self._telegraph_publisher = None
 
-        s1_sub = self._get_sub_cfg("stage1st")
-        if not bool(s1_sub.get("enabled", True)) and str(s1_sub.get("username") or "").strip():
-            logger.warning(
-                "检测到已填写 Stage1st 账号，但配置项 stage1st.enabled（启用 Stage1st 帖子解析）当前处于关闭状态，自动解析不会触发。"
-            )
         if self._s1_parser is None:
             self._s1_parser = Stage1stParser(
                 self._http_session,
-                config=s1_sub,
+                config=self._get_sub_cfg("stage1st"),
                 data_dir=self._data_dir,
                 kv_getter=self._kv_get,
                 kv_setter=self._kv_set,
             )
         else:
-            self._s1_parser.update_config(s1_sub)
+            self._s1_parser.update_config(self._get_sub_cfg("stage1st"))
 
         if self._nga_parser is None:
             self._nga_parser = NgaParser(
@@ -906,22 +879,6 @@ class ForumParserPlugin(Star):
             enable_bangumi=enable_bgm,
         )
         if not links:
-            get_extra = getattr(event, "get_extra", None)
-            prematched = (
-                get_extra(EXTRA_PREMATCHED_LINKS_KEY, None) if callable(get_extra) else None
-            )
-            if isinstance(prematched, list):
-                links = [
-                    lk
-                    for lk in prematched
-                    if isinstance(lk, ForumLink)
-                    and (
-                        (lk.forum == ForumType.STAGE1ST and enable_s1)
-                        or (lk.forum == ForumType.NGA and enable_nga)
-                        or (lk.forum == ForumType.BANGUMI and enable_bgm)
-                    )
-                ]
-        if not links:
             return
 
         max_links = max(1, int(parse_opts.get("max_links_per_message", 2)))
@@ -937,8 +894,8 @@ class ForumParserPlugin(Star):
             if not self._cooldown.check_and_mark(
                 session_key, link.forum, link.target_id, cooldown_sec
             ):
-                logger.info(
-                    f"跳过冷却期 ({cooldown_sec}s) 内的重复论坛链接: [{link.forum.display_name}] target={link.target_id}"
+                logger.debug(
+                    f"跳过冷却期内的重复论坛链接: {link.forum.value} target={link.target_id}"
                 )
                 continue
 
@@ -950,12 +907,10 @@ class ForumParserPlugin(Star):
                 msg_res = await self._parse_and_render_link(event, link, temp_scope)
                 yield msg_res
             except (ForumLoginRequiredError, ForumParseError) as e:
-                self._cooldown.unmark(session_key, link.forum, link.target_id)
                 logger.warning(f"自动解析论坛帖子失败 ({link.canonical_url}): {e}")
                 if send_error_hint:
                     yield event.plain_result(f"[{link.forum.display_name}] {e}")
             except Exception as e:
-                self._cooldown.unmark(session_key, link.forum, link.target_id)
                 logger.exception(f"自动解析渲染论坛帖子异常 ({link.canonical_url}): {e}")
                 if send_error_hint:
                     yield event.plain_result(f"[{link.forum.display_name}] 渲染图片失败：{e}")

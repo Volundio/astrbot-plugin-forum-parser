@@ -744,3 +744,137 @@ async def test_multipage_long_post_split_and_oversize_card_downgrade(tmp_path: P
     assert "(1/" in card_nodes[0].name
 
     await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_decimal_fontsize_rgb_spoiler_tg_cmd_cooldown_rollback_and_kv_fallback(
+    tmp_path: Path,
+) -> None:
+    """验证：
+    1. font-size:0.85em 小字图注保留而 font-size:0px 隐藏码剔除；rgb(255,255,255) !important 展开为反白；
+    2. 超限大图不重复下载 3 次，且支持回退至缩略图备选地址；
+    3. Telegram 群聊带 @BotName 后缀的手动指令不触发自动监听；
+    4. 自动解析异常时立即回滚冷却锁允许重发重试，且 _kv_get 在 default="" 时正常回退读取本地状态文件。
+    """
+    import main as plugin_pkg
+    from core.html_sanitizer import _stream_single_image_to_scope
+
+    raw_html = (
+        '<span style="font-size: 0.85em">正常小字号图注</span>'
+        '<span style="font-size: 0px">零字号隐藏干扰码</span>'
+        '<span style="color: rgb(255, 255, 255) !important">RGB富文本反白剧透</span>'
+    )
+    clean_h, _, _, _ = await process_post_html(
+        raw_html,
+        base_url="https://stage1st.com/2b/",
+        referer="https://stage1st.com/2b/",
+        embed_images=False,
+    )
+    assert "正常小字号图注" in clean_h
+    assert "零字号隐藏干扰码" not in clean_h
+    assert 'class="forum-spoiler"' in clean_h
+    assert "RGB富文本反白剧透" in clean_h
+
+    # 验证超限主图仅请求 1 次即中止并回退至缩略图备选链
+    thumb_png = _make_png_bytes(120, 120)
+    img_router = MockHttpRouter()
+    img_router.get(
+        "https://img.stage1st.com/forum/huge.png",
+        status=200,
+        body=b"x" * 4096,
+        headers={"Content-Type": "image/png", "Content-Length": "4096"},
+    )
+    img_router.get(
+        "https://img.stage1st.com/forum/huge.png.thumb.jpg",
+        status=200,
+        body=thumb_png,
+        headers={"Content-Type": "image/png"},
+    )
+    mgr = TempFileManager(tmp_path / "oversize_fb")
+    sc = mgr.create_scope()
+    async with aiohttp.ClientSession(middlewares=[img_router.middleware]) as sess:
+        saved_p, sz = await _stream_single_image_to_scope(
+            sess,
+            "https://img.stage1st.com/forum/huge.png",
+            sc,
+            referer="https://stage1st.com/2b/",
+            cookies=None,
+            same_site_hosts=None,
+            max_bytes=1024,
+            fallback_urls=["https://img.stage1st.com/forum/huge.png.thumb.jpg"],
+        )
+    assert saved_p is not None and sz == len(thumb_png)
+    huge_reqs = [r for r in img_router.requests if r[1].endswith("huge.png")]
+    assert len(huge_reqs) == 1
+    await sc.cleanup()
+
+    # 验证 Telegram @BotName 指令过滤、本地状态文件兜底读取及失败回滚冷却
+    flt = plugin_pkg.ForumAutoLinkFilter()
+    assert (
+        flt.filter(
+            AstrMessageEvent(
+                "/forum_parse@MyTestBot https://bbs.nga.cn/read.php?tid=55555",
+                platform_name="telegram",
+            ),
+            {},
+        )
+        is False
+    )
+    assert (
+        flt.filter(
+            AstrMessageEvent(
+                "/解析帖子@MyTestBot https://bbs.nga.cn/read.php?tid=55555",
+                platform_name="telegram",
+            ),
+            {},
+        )
+        is False
+    )
+
+    mocked = MockHttpRouter()
+    # 第 1 次发送：NGA 2 次尝试均超时失败 -> 回滚 60s 冷却锁
+    mocked.get("https://bbs.nga.cn/read.php?tid=55555&page=1&__output=11", exc=TimeoutError())
+    mocked.get("https://bbs.nga.cn/read.php?tid=55555&page=1&__output=11", exc=TimeoutError())
+    mocked.post("https://bbs.nga.cn/app_api.php?__lib=post&__act=list", exc=TimeoutError())
+    mocked.post("https://ngabbs.com/app_api.php?__lib=post&__act=list", exc=TimeoutError())
+    # 第 2 次立即重发同一链接：网络恢复返回正常数据 -> 未被冷却锁拦截，成功渲染输出
+    nga_ok_json = (
+        '{"data":{"__F":{"name":"水区"},'
+        '"__T":{"tid":55555,"subject":"重试恢复测试","authorid":1,"postdate":1763376000},'
+        '"__U":{"1":{"username":"楼主"}},'
+        '"__R":{"0":{"lou":0,"authorid":1,"content":"恢复正常"}}}}'
+    )
+    mocked.get(
+        "https://bbs.nga.cn/read.php?tid=55555&page=1&__output=11",
+        status=200,
+        body=nga_ok_json.encode("utf-8"),
+    )
+
+    class SimpleRenderer:
+        async def render_custom_template(self, *_: Any, **__: Any) -> str:
+            p = tmp_path / "retry_ok.jpg"
+            p.write_bytes(thumb_png)
+            return str(p)
+
+    plugin = plugin_pkg.ForumParserPlugin(
+        Context(html_renderer=SimpleRenderer()),
+        config={"parse_options": {"cooldown_seconds": 60}},
+    )
+    plugin._state_file = tmp_path / "auth_state.json"
+    plugin._state_file.write_text('{"s1_app_sid": "disk_fallback_sid"}', encoding="utf-8")
+    assert await plugin._kv_get("s1_app_sid", "") == "disk_fallback_sid"
+
+    plugin._temp_mgr = TempFileManager(tmp_path / "retry_temp")
+    plugin._http_session = aiohttp.ClientSession(middlewares=[mocked.middleware])
+    plugin._ensure_services()
+
+    ev = AstrMessageEvent("https://bbs.nga.cn/read.php?tid=55555", platform_name="aiocqhttp")
+    async with aclosing(plugin.on_forum_link_message(ev)) as agen1:
+        out1 = [r async for r in agen1]
+    assert out1 == []
+
+    async with aclosing(plugin.on_forum_link_message(ev)) as agen2:
+        out2 = [r async for r in agen2]
+    assert len(out2) == 1 and out2[0].kind == "chain"
+
+    await plugin.terminate()

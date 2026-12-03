@@ -45,10 +45,10 @@ REDIRECT_WRAPPER_HOSTS = {
     "weixin110.qq.com",
 }
 
-# 匹配文本中潜在的 HTTP(S) URL
+# 匹配文本中潜在的合法 ASCII HTTP(S) URL（启用 re.ASCII 避免 Unicode 大小写折叠误伤 s/k，自动截断紧邻中文与方括号表情）
 URL_CANDIDATE_PATTERN = re.compile(
-    r"https?://[^\s<>\"'`\u3000\uff08\uff09\u3010\u3011\u300a\u300b]+",
-    re.IGNORECASE,
+    r"https?://[^\s<>\"'`\[\]\x00-\x20\x7f-\uffff]+",
+    re.IGNORECASE | re.ASCII,
 )
 
 # URL 末尾常见粘连标点
@@ -118,13 +118,14 @@ def parse_forum_url(
         return None
 
     cleaned = _strip_trailing_punctuation(raw_url)
-    if not cleaned.lower().startswith(("http://", "https://")):
-        extracted = extract_urls_from_text(cleaned)
-        if not extracted:
-            return None
-        cleaned = _strip_trailing_punctuation(extracted[0])
-    cleaned = _unwrap_redirect_url(cleaned)
-    cleaned = _strip_trailing_punctuation(cleaned)
+    extracted = extract_urls_from_text(cleaned)
+    if not extracted:
+        return None
+    cleaned = _strip_trailing_punctuation(extracted[0])
+    unwrapped = _unwrap_redirect_url(cleaned)
+    if unwrapped != cleaned:
+        sub_extracted = extract_urls_from_text(unwrapped)
+        cleaned = _strip_trailing_punctuation(sub_extracted[0] if sub_extracted else unwrapped)
 
     try:
         parsed = urlparse(cleaned)
@@ -143,7 +144,7 @@ def parse_forum_url(
     if enable_s1 and host in s1_hosts:
         path = parsed.path or ""
         # 主域名下要求位于 /2b/ 路径下（兼容 /2b/thread-...、/2b/forum.php?...、/2b/archiver/...）
-        if not path.startswith("/2b/"):
+        if not path.lower().startswith("/2b/"):
             return None
 
         qs = parse_qs(parsed.query)
@@ -438,6 +439,10 @@ def extract_forum_links_from_event(
         elif parse_share_cards and comp_type_str == "Json":
             json_data = getattr(comp, "data", None)
             _walk_json_strings(json_data, candidate_urls)
+        elif parse_share_cards and comp_type_str == "Xml":
+            xml_data = getattr(comp, "data", None)
+            if xml_data:
+                candidate_urls.extend(extract_urls_from_text(str(xml_data)))
 
     # 3. Telegram 原生消息实体（text_link 等）
     if parse_share_cards:
@@ -489,6 +494,10 @@ class CooldownTracker:
 
     def clear(self) -> None:
         self._records.clear()
+
+    def unmark(self, session_id: str, forum: ForumType, tid: str) -> None:
+        """移除单条冷却记录（用于自动解析异常中断时回滚冷却锁，避免修复配置后重发被静默跳过）。"""
+        self._records.pop((session_id, forum.value, tid), None)
 
     def check_and_mark(
         self,

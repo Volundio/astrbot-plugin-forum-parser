@@ -158,11 +158,12 @@ class BoundedTaskLimiter:
         self._max_waiting = max(1, max_waiting)
         self._sem = asyncio.Semaphore(self._max_concurrent)
         self._waiting = 0
+        self._active = 0
 
     def update_limits(self, max_concurrent: int, max_waiting: int = 6) -> None:
         new_c = max(1, max_concurrent)
         self._max_waiting = max(1, max_waiting)
-        if new_c != self._max_concurrent and self._waiting == 0:
+        if new_c != self._max_concurrent and self._waiting == 0 and self._active == 0:
             self._max_concurrent = new_c
             self._sem = asyncio.Semaphore(new_c)
 
@@ -170,12 +171,15 @@ class BoundedTaskLimiter:
     async def acquire(self) -> AsyncIterator[None]:
         if self._waiting >= self._max_waiting:
             raise ConcurrencyLimitError("当前正在解析的帖子较多，请稍后再试。")
+        sem = self._sem
         self._waiting += 1
         try:
-            await self._sem.acquire()
+            await sem.acquire()
         finally:
             self._waiting -= 1
+        self._active += 1
         try:
             yield
         finally:
-            self._sem.release()
+            self._active -= 1
+            sem.release()

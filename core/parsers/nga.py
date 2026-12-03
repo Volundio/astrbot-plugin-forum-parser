@@ -209,8 +209,8 @@ def convert_nga_bbcode_to_html(
                 matched_positions.add(open_pos)
                 matched_positions.add(m.start())
 
-    # 即使在截断引用里缺少闭合，也允许常见块级/媒体标签解析并在末尾自动闭合
-    always_allow_open = {"quote", "collapse", "img", "b", "color", "del", "h", "list"}
+    # 即使在截断引用里缺少闭合，也允许常见块级/内联修饰标签解析并在末尾自动闭合（不含 img 等自包含媒体标签以防跨段吞正文）
+    always_allow_open = {"quote", "collapse", "b", "color", "del", "h", "list"}
 
     def _render_plain_segment(seg: str) -> str:
         if not seg:
@@ -276,17 +276,34 @@ def convert_nga_bbcode_to_html(
         cursor = end
 
         # 处理自包含内容型标签：[img]...[/img], [attach]...[/attach], [code]...[/code], [flash]...[/flash]
-        if not is_close and canon in {"img", "attach", "code", "flash"}:
-            # 寻找对应的闭合标签
+        if (
+            not is_close
+            and canon in {"img", "attach", "code", "flash"}
+            and start in matched_positions
+        ):
+            # 寻找同一嵌套层级对应的闭合标签
             close_idx = None
+            depth = 1
             for j in range(i + 1, len(tokens)):
                 mj = tokens[j]
                 cj, _ = _canonical_bb_tag(mj.group("tag"))
-                if mj.group("slash") and cj == canon:
-                    close_idx = j
-                    break
+                if cj == canon:
+                    if mj.group("slash"):
+                        depth -= 1
+                        if depth == 0:
+                            close_idx = j
+                            break
+                    elif canon == "code":
+                        depth += 1
+                    else:
+                        break
             if close_idx is not None:
                 inner_raw = text[end : tokens[close_idx].start()].strip()
+                if canon in {"img", "attach"} and (
+                    "\n" in inner_raw or "[" in inner_raw or "]" in inner_raw
+                ):
+                    i += 1
+                    continue
                 cursor = tokens[close_idx].end()
                 i = close_idx + 1
 
@@ -402,8 +419,23 @@ def convert_nga_bbcode_to_html(
                 out.append(f"<td{attr_s}>")
                 open_html_stack.append((canon, "</td>"))
             elif canon == "url":
-                if eq_val and eq_val.startswith(("http://", "https://")):
-                    esc_u = html.escape(eq_val, quote=True)
+                href_cand = eq_val
+                if not href_cand and start in matched_positions:
+                    for j in range(i + 1, len(tokens)):
+                        mj = tokens[j]
+                        cj, _ = _canonical_bb_tag(mj.group("tag"))
+                        if cj == "url":
+                            if mj.group("slash"):
+                                raw_inner_u = text[end : mj.start()].strip()
+                                if (
+                                    raw_inner_u.startswith(("http://", "https://"))
+                                    and "\n" not in raw_inner_u
+                                    and "[" not in raw_inner_u
+                                ):
+                                    href_cand = raw_inner_u
+                            break
+                if href_cand and href_cand.startswith(("http://", "https://")):
+                    esc_u = html.escape(href_cand, quote=True)
                     out.append(f'<a class="forum-link" href="{esc_u}">')
                     open_html_stack.append((canon, "</a>"))
                 else:
@@ -479,10 +511,10 @@ class NgaParser(BaseForumParser):
         **kwargs: Any,
     ) -> None:
         super().__init__(session, **kwargs)
-        self.cfg: dict[str, Any] = config or {}
+        self.cfg: dict[str, Any] = dict(config or {})
 
     def update_config(self, config: dict[str, Any] | None) -> None:
-        self.cfg = config or {}
+        self.cfg = dict(config or {})
 
     def _build_cookies(self) -> tuple[dict[str, str], bool]:
         """构造 NGA 请求 Cookie，返回 (cookies_dict, has_user_auth)。"""
@@ -725,21 +757,23 @@ class NgaParser(BaseForumParser):
         lou_num = int(lou_raw) if (lou_raw is not None and str(lou_raw).isdigit()) else 0
         op_author_id = str(t_info.get("authorid") or "")
         author_id = str(target_post.get("authorid") or op_author_id or "")
-        is_non_main_pid = bool(post_pid.isdigit() and int(post_pid) > 0)
+        is_non_zero_pid = bool(post_pid and post_pid != "0")
+        is_explicit_reply = bool(target_pid and is_non_zero_pid)
         is_op_reply = bool(
-            (lou_num > 0 or is_non_main_pid) and op_author_id and author_id == op_author_id
+            (lou_num > 0 or is_explicit_reply) and op_author_id and author_id == op_author_id
         )
 
         if lou_num > 0:
             is_main_post = False
             floor_label = f"楼主 · {lou_num}楼" if is_op_reply else f"{lou_num}楼"
-        elif is_non_main_pid or target_pid:
+        elif is_explicit_reply:
             # NGA 的单回复接口 read.php?pid=... 会固定把单条结果的 lou 填为 0，而主楼真实 pid 恒为 0
             is_main_post = False
             floor_label = f"楼主 · PID #{post_pid}" if is_op_reply else f"PID #{post_pid}"
         else:
             is_main_post = True
             floor_label = "楼主 · 1L"
+            is_op_reply = False
 
         title = html.unescape(
             str(
@@ -916,18 +950,20 @@ class NgaParser(BaseForumParser):
         )
         op_uid = str(payload.get("tauthorid") or "")
         author_id = str((author_obj or {}).get("uid") or (op_uid if lou_num == 0 else ""))
-        is_non_main_pid = bool(post_pid.isdigit() and int(post_pid) > 0)
-        is_op_reply = bool((lou_num > 0 or is_non_main_pid) and op_uid and author_id == op_uid)
+        is_non_zero_pid = bool(post_pid and post_pid != "0")
+        is_explicit_reply = bool(target_pid and is_non_zero_pid)
+        is_op_reply = bool((lou_num > 0 or is_explicit_reply) and op_uid and author_id == op_uid)
 
         if lou_num > 0:
             is_main_post = False
             floor_label = f"楼主 · {lou_num}楼" if is_op_reply else f"{lou_num}楼"
-        elif is_non_main_pid or target_pid:
+        elif is_explicit_reply:
             is_main_post = False
             floor_label = f"楼主 · PID #{post_pid}" if is_op_reply else f"PID #{post_pid}"
         else:
             is_main_post = True
             floor_label = "楼主 · 1L"
+            is_op_reply = False
 
         title = html.unescape(
             str(
@@ -967,18 +1003,32 @@ class NgaParser(BaseForumParser):
 
         attach_map: dict[str, str] = {}
         orphan_img_urls: list[str] = []
-        for att in target_post.get("attachs") or []:
+        raw_attachs = target_post.get("attachs")
+        att_iter = (
+            raw_attachs.values()
+            if isinstance(raw_attachs, dict)
+            else (raw_attachs if isinstance(raw_attachs, list) else [])
+        )
+        for att in att_iter:
             if not isinstance(att, dict):
                 continue
             att_u = str(att.get("attachurl") or "").strip()
             if not att_u:
                 continue
             full_u = (
-                att_u
-                if att_u.startswith("http")
+                _resolve_nga_img_src(att_u)
+                if att_u.startswith(("http://", "https://", "//"))
                 else _resolve_nga_img_src("./" + att_u.lstrip("/"))
             )
-            if full_u and full_u.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+            if not full_u:
+                continue
+            aid = str(att.get("aid") or att.get("name") or "")
+            if aid:
+                attach_map[aid] = full_u
+            att_type = str(att.get("type") or "").lower()
+            if att_type == "img" or full_u.lower().endswith(
+                (".png", ".jpg", ".jpeg", ".gif", ".webp")
+            ):
                 orphan_img_urls.append(full_u)
 
         return {
@@ -1063,9 +1113,26 @@ class NgaParser(BaseForumParser):
                 tid, cookies, pid=target_pid, page=req_page
             )
             if read_data is not None:
-                extracted = self._extract_from_read_data(
-                    tid, read_data, target_pid=target_pid, target_floor=target_floor
-                )
+                try:
+                    extracted = self._extract_from_read_data(
+                        tid, read_data, target_pid=target_pid, target_floor=target_floor
+                    )
+                except ForumParseError:
+                    expected_floor_page = (target_floor // 20) + 1
+                    if target_floor > 0 and req_page != expected_floor_page:
+                        req_page = expected_floor_page
+                        retry_data, _ = await self._fetch_via_read_php(
+                            tid, cookies, pid="", page=req_page
+                        )
+                        if retry_data is not None:
+                            extracted = self._extract_from_read_data(
+                                tid,
+                                retry_data,
+                                target_pid=target_pid,
+                                target_floor=target_floor,
+                            )
+                    if extracted is None:
+                        raise
             else:
                 app_data, err_app = await self._fetch_via_app_api(
                     tid, cookies, pid=target_pid, page=req_page

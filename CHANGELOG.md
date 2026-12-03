@@ -2,6 +2,23 @@
 
 All notable changes to `astrbot_plugin_forum_parser` will be documented in this file.
 
+## [v0.4.3] - 2026-12-04
+
+### Fixed
+- **链接识别与手动指令触发一致性修复**：
+  - 修复聊天消息中 URL 末尾紧贴中文文本或方括号表情（无空格分隔，如 `tid=12345笑死`、`#post_100神回复`）时链接漏识别或丢失指定楼层号的问题；补充支持 OneBot `Xml` 卡片提取。
+  - 修复 Telegram 群聊带 `@BotName` 后缀的手动指令（如 `/forum_parse@BotName <url>`）与自动监听重复触发的问题；自动解析异常中断时自动回滚 `CooldownTracker` 冷却锁，允许恢复网络或补填凭据后立即重发重试。
+- **Telegraph 超长单节点分页发布修复**：
+  - 修复以 `<br />` 分行的超长 S1 / NGA 帖子及超大单段落/代码块合并进单个顶层节点后突破 Telegraph 单页 `64KB` 上限（`CONTENT_TOO_BIG`）的问题，新增自然分段与超限单节点内部递归切分机制。
+- **三站点解析器与 HTML 清洗器边界缺陷修复**：
+  - **NGA**：修复引用块中截断未闭合 `[img]` 标签跨段吞噬后续正文的问题；修复移动端 `app_api.php` 容灾通道将主楼误标为 `PID #1` 及遗漏字典格式附件、`[attach]` 映射与旧图床域名迁移的问题；支持无等号 `[url]https://...[/url]` 超链接与 `#l<楼层>` 错页自动校准。
+  - **Stage1st**：修复 WebUI 热更新账号密码/`app_sid` 后仍沿用旧内存会话缓存的问题；优化网页端开启阿里云 ESA WAF 时超过 7 页的长专楼 `findpost` 检索策略（优先扫描最新页）；修复 Discuz `<td id="postmessage_...">` 内孤立 `</div>` 越级截断后半段正文及 `.pattl` 同 `aid` 附件重复问题。
+  - **Bangumi**：修复无评论区的帖子/日志在请求不存在的 `#post_...` 楼层时静默返回主楼的问题；关闭 `embed_images` 或预取失败时统一清空辅助图片外链，并校验 `bmo.js` 缓存内容合法性。
+  - **HTML 清洗与下载防线**：修复 `HIDDEN_STYLE_RE` 误删 `font-size: 0.85em` 等正常小数号图注的问题；新增 `rgb(255, 255, 255)` 近白富文本与 `!important` 反白剧透识别；修复超体积上限图片因异常类型未命中而被重复下载 3 次的问题（支持直接回退缩略图备选链）。
+- **并发安全与配置/持久化加固**：
+  - 修复 `BoundedTaskLimiter.update_limits` 在有活跃任务时重建信号量导致并发度虚增的问题，以及 `TempFileManager` 跨线程操作 `_tracked` 字典的竞态问题。
+  - 修复 `_kv_get` 在默认值为空串时无法回退读取本地 `auth_state.json` 状态文件、`max_rendered_card_mb=0` 配置失效及空字符串配置转型异常问题；补齐 Bangumi 贴贴与关联封面在轻量内存缓存中的体积计入与释放。
+
 ## [v0.4.2] - 2026-12-01
 
 ### Fixed

@@ -178,3 +178,24 @@ def test_cooldown_tracker() -> None:
     assert tracker.check_and_mark("sess1", ForumType.NGA, "100", 30) is False
     assert tracker.check_and_mark("sess2", ForumType.NGA, "100", 30) is True
     assert tracker.check_and_mark("sess1", ForumType.STAGE1ST, "100", 30) is True
+    tracker.unmark("sess1", ForumType.NGA, "100")
+    assert tracker.check_and_mark("sess1", ForumType.NGA, "100", 30) is True
+
+
+def test_urls_glued_with_chinese_text_and_brackets() -> None:
+    l_nga = parse_forum_url("https://bbs.nga.cn/read.php?tid=42396123笑死我了")
+    assert l_nga is not None and l_nga.tid == "42396123"
+
+    l_nga_br = parse_forum_url("https://bbs.nga.cn/read.php?tid=42396123[doge]")
+    assert l_nga_br is not None and l_nga_br.tid == "42396123"
+
+    l_bgm = parse_forum_url("https://bangumi.tv/group/topic/475273大家怎么看")
+    assert l_bgm is not None and l_bgm.tid == "475273" and l_bgm.sub_type == "group_topic"
+
+    l_bgm_floor = parse_forum_url("https://bgm.tv/rakuen/topic/group/475273#post_4102983楼主回复了")
+    assert l_bgm_floor is not None and l_bgm_floor.pid == "4102983"
+
+    l_s1_floor = parse_forum_url(
+        "https://stage1st.com/2b/forum.php?mod=redirect&goto=findpost&ptid=2196337&pid=70514830神回复"
+    )
+    assert l_s1_floor is not None and l_s1_floor.tid == "2196337" and l_s1_floor.pid == "70514830"

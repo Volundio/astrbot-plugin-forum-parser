@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -59,7 +60,8 @@ def parse_s1_smiley_url(url: str) -> tuple[str, str, str] | None:
 
 def _extract_zip_bytes_to_dir(zip_bytes: bytes, target_dir: Path, marker_name: str) -> int:
     """在线程中校验并安全解压 kawaiidora/s1emoticon 发行包至目标目录，返回写入表情总数。"""
-    staging_dir = target_dir.parent / f".{target_dir.name}_staging_{os.getpid()}"
+    uniq_tag = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    staging_dir = target_dir.parent / f".{target_dir.name}_staging_{uniq_tag}"
     shutil.rmtree(staging_dir, ignore_errors=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
@@ -117,7 +119,7 @@ def _extract_zip_bytes_to_dir(zip_bytes: bytes, target_dir: Path, marker_name: s
         (staging_dir / marker_name).write_text(S1_EMOTICON_RELEASE_TAG, encoding="utf-8")
 
         target_dir.parent.mkdir(parents=True, exist_ok=True)
-        backup_dir = target_dir.parent / f".{target_dir.name}_old_{os.getpid()}"
+        backup_dir = target_dir.parent / f".{target_dir.name}_old_{uniq_tag}"
         shutil.rmtree(backup_dir, ignore_errors=True)
         if target_dir.exists():
             os.replace(target_dir, backup_dir)

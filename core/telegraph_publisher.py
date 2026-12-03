@@ -24,7 +24,7 @@ from .html_sanitizer import (
     parse_html,
     rewrite_legacy_media_url,
 )
-from .io_guard import mime_to_ext
+from .io_guard import mime_to_ext, read_response_bounded
 from .models import ForumParseError, ParsedThread
 from .parsers.base import DEFAULT_BROWSER_UA
 from .temp_manager import TempScope
@@ -158,11 +158,13 @@ def convert_html_to_telegraph_nodes(
 
     blocks: list[dict[str, Any]] = []
     inline_buf: list[TelegraphNode] = []
+    inline_chars = 0
 
     def _flush_inline_to_p() -> None:
-        nonlocal inline_buf
+        nonlocal inline_buf, inline_chars
         cleaned = _trim_inline_whitespace(inline_buf)
         inline_buf = []
+        inline_chars = 0
         if cleaned:
             blocks.append({"tag": "p", "children": cleaned})
 
@@ -261,6 +263,7 @@ def convert_html_to_telegraph_nodes(
             )
 
     def _walk_block(node: MiniNode) -> None:
+        nonlocal inline_chars
         if node.is_text:
             txt = node.text.replace("\r", "")
             if "\n" in txt:
@@ -268,10 +271,15 @@ def convert_html_to_telegraph_nodes(
                 for idx, part in enumerate(parts):
                     if part:
                         inline_buf.append(part)
+                        inline_chars += len(part)
                     if idx + 1 < len(parts):
-                        inline_buf.append({"tag": "br"})
+                        if inline_chars >= 1600:
+                            _flush_inline_to_p()
+                        else:
+                            inline_buf.append({"tag": "br"})
             elif txt:
                 inline_buf.append(txt)
+                inline_chars += len(txt)
             return
 
         tag = node.tag
@@ -289,12 +297,17 @@ def convert_html_to_telegraph_nodes(
             return
 
         if tag == "br":
-            inline_buf.append({"tag": "br"})
+            if inline_chars >= 1600:
+                _flush_inline_to_p()
+            else:
+                inline_buf.append({"tag": "br"})
             return
 
         if tag == "img":
             if "forum-smiley" in classes:
-                inline_buf.append(_smiley_node_to_text(node))
+                sm_txt = _smiley_node_to_text(node)
+                inline_buf.append(sm_txt)
+                inline_chars += len(sm_txt)
             else:
                 _emit_image_block(node)
             return
@@ -421,7 +434,9 @@ def convert_html_to_telegraph_nodes(
                 _walk_block(ch)
             return
 
-        inline_buf.extend(_collect_inline(node))
+        inlines = _collect_inline(node)
+        inline_buf.extend(inlines)
+        inline_chars += len(node.inner_text())
 
     _walk_block(root)
     return blocks
@@ -518,21 +533,116 @@ def build_full_telegraph_document(
     return nodes
 
 
+def _json_byte_len(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+def _split_long_string_for_telegraph(text: str, max_bytes: int) -> list[str]:
+    """将单个超大字符串按行或字符边界安全切分为不超过字节预算的片段。"""
+    if not text or _json_byte_len(text) <= max_bytes:
+        return [text] if text else []
+
+    safe_char_step = max(128, (max_bytes - 64) // 6)
+    pieces: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        end = min(n, pos + safe_char_step)
+        if end < n:
+            nl = text.rfind("\n", pos + safe_char_step // 2, end)
+            if nl > pos:
+                end = nl + 1
+        chunk = text[pos:end]
+        while len(chunk) > 1 and _json_byte_len(chunk) > max_bytes:
+            chunk = chunk[: len(chunk) // 2]
+        pieces.append(chunk)
+        pos += len(chunk)
+    return pieces
+
+
+def _split_oversize_node(node: dict[str, Any], max_bytes: int) -> list[dict[str, Any]]:
+    """当单个顶层块节点（如超长 <p>、<pre>、<blockquote>、<ul>）超过单页预算时安全拆分为多个合法块节点。"""
+    if (_json_byte_len(node) + 2) <= max_bytes:
+        return [node]
+
+    tag = str(node.get("tag") or "p")
+    attrs = node.get("attrs")
+    children = node.get("children")
+    if not isinstance(children, list) or not children:
+        return [node]
+
+    def _wrap(ch_list: list[TelegraphNode]) -> dict[str, Any]:
+        out: dict[str, Any] = {"tag": tag}
+        if attrs:
+            out["attrs"] = attrs
+        out["children"] = ch_list
+        return out
+
+    inner_budget = max(512, max_bytes - _json_byte_len(_wrap([])) - 32)
+    expanded_children: list[TelegraphNode] = []
+    for ch in children:
+        if isinstance(ch, str):
+            if _json_byte_len(ch) > inner_budget:
+                expanded_children.extend(_split_long_string_for_telegraph(ch, inner_budget))
+            else:
+                expanded_children.append(ch)
+        elif isinstance(ch, dict):
+            if (_json_byte_len(ch) + 2) > inner_budget and ch.get("children"):
+                expanded_children.extend(_split_oversize_node(ch, inner_budget))
+            else:
+                expanded_children.append(ch)
+
+    result_nodes: list[dict[str, Any]] = []
+    cur_children: list[TelegraphNode] = []
+    base_overhead = _json_byte_len(_wrap([])) + 2
+    cur_sz = base_overhead
+
+    def _emit_cur() -> None:
+        nonlocal cur_children, cur_sz
+        trimmed = (
+            _trim_inline_whitespace(cur_children)
+            if tag in {"p", "blockquote", "aside", "h3", "h4", "li"}
+            else cur_children
+        )
+        cur_children = []
+        cur_sz = base_overhead
+        if trimmed:
+            result_nodes.append(_wrap(trimmed))
+
+    for item in expanded_children:
+        item_sz = _json_byte_len(item) + 2
+        if cur_children and (cur_sz + item_sz) > max_bytes:
+            _emit_cur()
+        cur_children.append(item)
+        cur_sz += item_sz
+
+    if cur_children:
+        _emit_cur()
+
+    return result_nodes or [node]
+
+
 def _split_nodes_by_byte_budget(
     nodes: list[dict[str, Any]],
     max_bytes: int = MAX_TELEGRAPH_CONTENT_BYTES,
 ) -> list[list[dict[str, Any]]]:
-    """按 Telegraph 单页 64KB 限制安全切分节点列表，支持自动多页续读。"""
-    full_encoded = json.dumps(nodes, ensure_ascii=False).encode("utf-8")
-    if len(full_encoded) <= max_bytes:
+    """按 Telegraph 单页 64KB 限制安全切分节点列表（含超限单节点内部切分），支持自动多页续读。"""
+    if _json_byte_len(nodes) <= max_bytes:
         return [nodes]
+
+    normalized_nodes: list[dict[str, Any]] = []
+    for raw_node in nodes:
+        if (_json_byte_len(raw_node) + 2) > max_bytes:
+            normalized_nodes.extend(_split_oversize_node(raw_node, max_bytes))
+        else:
+            normalized_nodes.append(raw_node)
 
     chunks: list[list[dict[str, Any]]] = []
     cur_chunk: list[dict[str, Any]] = []
     cur_bytes = 2  # "[]"
 
-    for node in nodes:
-        node_bytes = len(json.dumps(node, ensure_ascii=False).encode("utf-8")) + 2
+    for node in normalized_nodes:
+        node_bytes = _json_byte_len(node) + 2
         if cur_chunk and (cur_bytes + node_bytes) > max_bytes:
             chunks.append(cur_chunk)
             cur_chunk = [node]
@@ -543,7 +653,7 @@ def _split_nodes_by_byte_budget(
 
     if cur_chunk:
         chunks.append(cur_chunk)
-    return chunks or [nodes]
+    return chunks or [normalized_nodes]
 
 
 class TelegraphPublisher:
@@ -604,7 +714,8 @@ class TelegraphPublisher:
                     headers=headers,
                     timeout=timeout,
                 ) as resp:
-                    payload = await resp.json(content_type=None)
+                    raw_bytes = await read_response_bounded(resp, max_bytes=256 * 1024)
+                    payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
                     if resp.status == 200 and isinstance(payload, dict) and payload.get("ok"):
                         token = str((payload.get("result") or {}).get("access_token") or "").strip()
                         if token:
@@ -652,7 +763,8 @@ class TelegraphPublisher:
                             if (resp.status >= 500 or resp.status == 429) and attempt == 0:
                                 continue
                             break
-                        payload = await resp.json(content_type=None)
+                        raw_bytes = await read_response_bounded(resp, max_bytes=256 * 1024)
+                        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
                         if isinstance(payload, dict) and payload.get("success"):
                             u = str((payload.get("data") or {}).get("url") or "").strip()
                             if u.startswith("https://"):
@@ -910,7 +1022,8 @@ class TelegraphPublisher:
                     headers=headers,
                     timeout=timeout,
                 ) as resp:
-                    payload = await resp.json(content_type=None)
+                    raw_bytes = await read_response_bounded(resp, max_bytes=256 * 1024)
+                    payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
                     if resp.status == 200 and isinstance(payload, dict) and payload.get("ok"):
                         page_url = str((payload.get("result") or {}).get("url") or "").strip()
                         if page_url.startswith("https://"):

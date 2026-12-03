@@ -372,13 +372,13 @@ class BangumiParser(BaseForumParser):
         **kwargs: Any,
     ) -> None:
         super().__init__(session, **kwargs)
-        self.cfg: dict[str, Any] = config or {}
+        self.cfg: dict[str, Any] = dict(config or {})
         self._cached_bmo_js: str | None = None
         self._cached_bmo_manifest: dict[str, Any] | None = None
         self._bmo_png_cache: OrderedDict[str, str] = OrderedDict()
 
     def update_config(self, config: dict[str, Any] | None) -> None:
-        self.cfg = config or {}
+        self.cfg = dict(config or {})
 
     def _build_cookies(self) -> tuple[dict[str, str], bool]:
         raw_cookie = str(self.cfg.get("cookie") or "").strip()
@@ -445,7 +445,8 @@ class BangumiParser(BaseForumParser):
                         if resp.status >= 500 and attempt == 0:
                             continue
                         return None, last_err
-                    return await resp.json(content_type=None), ""
+                    raw_bytes = await read_response_bounded(resp)
+                    return json.loads(raw_bytes.decode("utf-8", errors="replace")), ""
             except Exception as e:
                 last_err = _format_bgm_exc(e)
                 if attempt == 0:
@@ -639,8 +640,12 @@ class BangumiParser(BaseForumParser):
         replies_count = len(reply_divs)
 
         # 指定楼层匹配（若传入 #post_... 且不等于主楼 post_id）
-        if target_pid and target_pid != op_pid and cmt_list is not None:
-            target_div = cmt_list.find_first(tag="div", id_exact=f"post_{target_pid}")
+        if target_pid and target_pid != op_pid:
+            target_div = (
+                cmt_list.find_first(tag="div", id_exact=f"post_{target_pid}")
+                if cmt_list is not None
+                else None
+            )
             if target_div is None:
                 raise ForumParseError(f"页面中未找到指定楼层 (#post_{target_pid})")
             rep = self._extract_reply_div(doc, target_div, op_uid=op_uid)
@@ -800,8 +805,12 @@ class BangumiParser(BaseForumParser):
                     )
 
         # 若指定具体评论楼层 #post_...
-        if target_pid and cmt_list is not None:
-            target_div = cmt_list.find_first(tag="div", id_exact=f"post_{target_pid}")
+        if target_pid:
+            target_div = (
+                cmt_list.find_first(tag="div", id_exact=f"post_{target_pid}")
+                if cmt_list is not None
+                else None
+            )
             if target_div is None:
                 raise ForumParseError(f"日志页面中未找到指定评论 (#post_{target_pid})")
             rep = self._extract_reply_div(doc, target_div, op_uid=op_uid)
@@ -904,6 +913,12 @@ class BangumiParser(BaseForumParser):
             )
             av_obj = creator.get("avatar") or {}
             raw_bb = str(target_post.get("content") or "")
+            raw_rep_cnt = data.get("replyCount")
+            rep_cnt = (
+                int(raw_rep_cnt)
+                if isinstance(raw_rep_cnt, int | str) and str(raw_rep_cnt).isdigit()
+                else None
+            )
             return {
                 "tid": tid,
                 "pid": str(target_post.get("id") or target_pid),
@@ -923,7 +938,7 @@ class BangumiParser(BaseForumParser):
                 "author_sign": str(creator.get("sign") or ""),
                 "created_at": _format_ts_cn(target_post.get("createdAt") or data.get("createdAt")),
                 "reading_time": "",
-                "replies": data.get("replyCount"),
+                "replies": rep_cnt,
                 "score": None,
                 "reactions": [],
                 "related_subjects": [],
@@ -952,6 +967,12 @@ class BangumiParser(BaseForumParser):
             user_obj = data.get("user") or {}
             av_obj = user_obj.get("avatar") or {}
             category, title = _extract_leading_category(str(data.get("title") or ""))
+            raw_blog_rep = data.get("replies")
+            blog_rep_cnt = (
+                int(raw_blog_rep)
+                if isinstance(raw_blog_rep, int | str) and str(raw_blog_rep).isdigit()
+                else None
+            )
             return {
                 "tid": tid,
                 "pid": "",
@@ -972,7 +993,7 @@ class BangumiParser(BaseForumParser):
                 "author_sign": str(user_obj.get("sign") or ""),
                 "created_at": _format_ts_cn(data.get("createdAt")),
                 "reading_time": "",
-                "replies": data.get("replies"),
+                "replies": blog_rep_cnt,
                 "score": None,
                 "reactions": [],
                 "related_subjects": related_subjects,
@@ -1015,7 +1036,7 @@ class BangumiParser(BaseForumParser):
             _schedule(rs.cover)
 
         if not url_tasks:
-            return author_avatar, group_icon
+            return "", ""
 
         resolved_map: dict[str, str] = {}
         results = await asyncio.gather(*url_tasks.values(), return_exceptions=True)
@@ -1024,11 +1045,11 @@ class BangumiParser(BaseForumParser):
                 resolved_map[orig_u] = res
 
         for rx in reactions:
-            if rx.emoji_url in resolved_map:
-                rx.emoji_url = resolved_map[rx.emoji_url]
+            if rx.emoji_url.startswith("http"):
+                rx.emoji_url = resolved_map.get(rx.emoji_url, "")
         for rs in related_subjects:
-            if rs.cover in resolved_map:
-                rs.cover = resolved_map[rs.cover]
+            if rs.cover.startswith("http"):
+                rs.cover = resolved_map.get(rs.cover, "")
 
         return (
             resolved_map.get(author_avatar, ""),
@@ -1151,7 +1172,9 @@ class BangumiParser(BaseForumParser):
                 ) as resp:
                     if resp.status == 200:
                         raw = await read_response_bounded(resp)
-                        self._cached_bmo_js = raw.decode("utf-8", errors="replace")
+                        js_text = raw.decode("utf-8", errors="replace")
+                        if "Bmoji" in js_text and "</script" not in js_text.lower():
+                            self._cached_bmo_js = js_text
             except Exception as e:
                 logger.debug(f"拉取 Bangumi Bmoji 运行时脚本失败: {e}")
 
@@ -1355,6 +1378,10 @@ class BangumiParser(BaseForumParser):
         else:
             author_avatar = ""
             group_icon = ""
+            for rx in reactions:
+                rx.emoji_url = ""
+            for rs in related_subjects:
+                rs.cover = ""
 
         return ParsedThread(
             forum=ForumType.BANGUMI,

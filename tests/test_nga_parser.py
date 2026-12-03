@@ -231,3 +231,42 @@ async def test_nga_specific_pid_floor_parse() -> None:
     assert res_b.is_main_post is False
     assert res_b.floor_label == "45楼"
     assert "即便是金庸也在不断进化" in res_b.content_html
+
+
+def test_nga_unclosed_img_in_quote_and_app_api_dict_attach_main_post() -> None:
+    """验证引用内未闭合 [img] 不会吞噬后续正文，且 app_api 主楼标签与 dict 附件映射正常。"""
+    raw_bb = (
+        "[quote]前层截断引用[img]http://truncated.example/half[/quote]\n"
+        "主楼核心正文段落保留测试 [url]https://bbs.nga.cn/read.php?tid=100[/url]\n"
+        "[img]./mon_202611/17/real_body.png[/img]"
+    )
+    html_out, used_imgs = convert_nga_bbcode_to_html(raw_bb)
+    assert "主楼核心正文段落保留测试" in html_out
+    assert 'href="https://bbs.nga.cn/read.php?tid=100"' in html_out
+    assert "https://img.nga.cn/attachments/mon_202611/17/real_body.png" in used_imgs
+
+    extracted = NgaParser._extract_from_app_data(
+        "40009999",
+        {
+            "code": 0,
+            "tsubject": "移动端主楼与字典附件测试",
+            "result": [
+                {
+                    "pid": 1,
+                    "lou": 0,
+                    "content": "正文[attach]88[/attach]",
+                    "attachs": {
+                        "0": {
+                            "aid": "88",
+                            "attachurl": "http://img.nga.178.com/attachments/mon_202611/a.png",
+                        },
+                        "1": {"aid": "89", "attachurl": "mon_202611/b.png"},
+                    },
+                }
+            ],
+        },
+    )
+    assert extracted["is_main_post"] is True
+    assert extracted["floor_label"] == "楼主 · 1L"
+    assert extracted["attach_map"]["88"] == "https://img.nga.cn/attachments/mon_202611/a.png"
+    assert len(extracted["orphan_img_urls"]) == 2

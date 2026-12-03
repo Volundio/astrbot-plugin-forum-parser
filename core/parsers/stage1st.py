@@ -82,7 +82,7 @@ PAGE_IN_THREAD_RE = re.compile(r"/thread-\d+-(\d+)-\d+\.html")
 ATTACH_BBCODE_RE = re.compile(r"\[attach\](\d{1,12})\[/attach\]", re.IGNORECASE)
 S1_BBCODE_EMOTE_RE = re.compile(r"\[([fcadgb]):([0-9]{1,4})\]", re.IGNORECASE)
 CODE_OR_PRE_SPLIT_RE = re.compile(
-    r"(<(?:code|pre)\b[^>]*>.*?</(?:code|pre)>)", re.IGNORECASE | re.DOTALL
+    r"(<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>)", re.IGNORECASE | re.DOTALL
 )
 S1_PREFIX_TO_PACK = {
     "f": "face2017",
@@ -347,7 +347,7 @@ class Stage1stParser(BaseForumParser):
         **kwargs: Any,
     ) -> None:
         super().__init__(session, **kwargs)
-        self.cfg: dict[str, Any] = config or {}
+        self.cfg: dict[str, Any] = dict(config or {})
         self._mem_app_sid: str = ""
         self._mem_web_cookies: dict[str, str] = {}
         self._mem_app_cookies: dict[str, str] = {}
@@ -363,9 +363,22 @@ class Stage1stParser(BaseForumParser):
         return await self._emoticon_mgr.resolve_smiley_data_uri(url, self.session)
 
     def update_config(self, config: dict[str, Any] | None) -> None:
-        new_cfg = config or {}
-        if str(new_cfg.get("cookie") or "").strip() != str(self.cfg.get("cookie") or "").strip():
+        new_cfg = dict(config or {})
+        old_cookie = str(self.cfg.get("cookie") or "").strip()
+        new_cookie = str(new_cfg.get("cookie") or "").strip()
+        if new_cookie != old_cookie:
             self._web_waf_blocked_until = 0.0
+
+        auth_keys = ("username", "password", "question_id", "answer", "app_sid", "cookie")
+        if any(
+            str(new_cfg.get(k) or "").strip() != str(self.cfg.get(k) or "").strip()
+            for k in auth_keys
+        ):
+            self._mem_app_sid = ""
+            self._mem_web_cookies = {}
+            self._mem_app_cookies = {}
+            self._last_app_login_err = ""
+
         self.cfg = new_cfg
 
     def _mark_web_waf_blocked(self) -> None:
@@ -455,7 +468,8 @@ class Stage1stParser(BaseForumParser):
                 headers={"User-Agent": DEFAULT_BROWSER_UA, "Referer": S1_WEB_BASE},
                 timeout=S1_REQUEST_TIMEOUT,
             ) as init_resp:
-                init_text = await init_resp.text(errors="replace")
+                init_raw = await read_response_bounded(init_resp, max_bytes=512 * 1024)
+                init_text = init_raw.decode("utf-8", errors="replace")
                 if _is_s1_waf_challenge(init_resp.headers, init_text):
                     self._mark_web_waf_blocked()
                     return {}
@@ -502,7 +516,8 @@ class Stage1stParser(BaseForumParser):
                     headers=req_headers,
                     timeout=S1_REQUEST_TIMEOUT,
                 ) as resp:
-                    body_text = await resp.text(errors="replace")
+                    body_raw = await read_response_bounded(resp, max_bytes=512 * 1024)
+                    body_text = body_raw.decode("utf-8", errors="replace")
                     if _is_s1_waf_challenge(resp.headers, body_text):
                         self._mark_web_waf_blocked()
                         return {}
@@ -804,9 +819,34 @@ class Stage1stParser(BaseForumParser):
                     except (TypeError, ValueError):
                         total_cnt = 0
                     total_pages = (total_cnt + 39) // 40
-                    scan_pages = [
-                        p_no for p_no in range(1, min(8, total_pages + 1)) if p_no != init_page
-                    ]
+                    if init_page > 1:
+                        cand_pages = [
+                            init_page - 1,
+                            init_page + 1,
+                            total_pages,
+                            *range(1, min(6, total_pages + 1)),
+                        ]
+                    elif total_pages > 7:
+                        cand_pages = [
+                            total_pages,
+                            total_pages - 1,
+                            total_pages - 2,
+                            2,
+                            3,
+                            4,
+                        ]
+                    else:
+                        cand_pages = list(range(1, min(8, total_pages + 1)))
+                    scan_pages: list[int] = []
+                    for p_no in cand_pages:
+                        if (
+                            1 <= p_no <= total_pages
+                            and p_no != init_page
+                            and p_no not in scan_pages
+                        ):
+                            scan_pages.append(p_no)
+                        if len(scan_pages) >= 7:
+                            break
                     for p_no in scan_pages:
                         extra_page, _, extra_err = await self._post_app_endpoint(
                             "thread/page",
@@ -1074,7 +1114,19 @@ class Stage1stParser(BaseForumParser):
 
         author = "匿名"
         author_id = ""
-        authi_links = post_div.find_all(tag="a", predicate=lambda n: "xw1" in n.classes)
+        header_scopes = [
+            s
+            for s in (
+                post_div.find_first(class_name="pi"),
+                post_div.find_first(class_name="pls"),
+            )
+            if s is not None
+        ]
+        authi_links: list[MiniNode] = []
+        for scope_node in header_scopes:
+            authi_links.extend(scope_node.find_all(tag="a", predicate=lambda n: "xw1" in n.classes))
+        if not authi_links and not header_scopes:
+            authi_links = post_div.find_all(tag="a", predicate=lambda n: "xw1" in n.classes)
         for a in authi_links:
             name = a.inner_text().strip()
             if name:
@@ -1125,7 +1177,10 @@ class Stage1stParser(BaseForumParser):
         referenced_aids: set[str] = set()
         if msg_td:
             for img in msg_td.find_all(tag="img"):
-                aid = img.get_attr("aid") or img.get_attr("id").removeprefix("aimg_")
+                img_id = img.get_attr("id")
+                aid = img.get_attr("aid") or (
+                    img_id.removeprefix("aimg_") if img_id.startswith("aimg_") else ""
+                )
                 if aid:
                     referenced_aids.add(aid)
 
@@ -1159,9 +1214,13 @@ class Stage1stParser(BaseForumParser):
                     or img_id.startswith("aimg_")
                 ):
                     continue
-                aid = img.get_attr("aid") or img_id.removeprefix("aimg_")
+                aid = img.get_attr("aid") or (
+                    img_id.removeprefix("aimg_") if img_id.startswith("aimg_") else ""
+                )
                 if aid and aid in referenced_aids:
                     continue
+                if aid:
+                    referenced_aids.add(aid)
                 extra_attach_imgs.append(img.to_html())
         if extra_attach_imgs:
             raw_html = (
@@ -1555,6 +1614,9 @@ class Stage1stParser(BaseForumParser):
 
             if refreshed_media_cookies:
                 media_cookies = refreshed_media_cookies
+                for stale_p in list(pre_downloaded_files.values()):
+                    with contextlib.suppress(OSError):
+                        await asyncio.to_thread(Path(stale_p).unlink, True)
                 post_image_urls.clear()
                 pre_downloaded_files.clear()
                 uninlined_flags.clear()

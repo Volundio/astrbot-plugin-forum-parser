@@ -523,3 +523,39 @@ async def test_bangumi_platform_restriction_onebot_only_never_telegram(tmp_path:
     assert "番组开发" in nodes[0].content[0].text
 
     await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_bangumi_missing_comment_list_floor_link_raises_and_embed_false_clears_aux() -> None:
+    """验证无评论区的 Bangumi 帖子/日志在请求不存在的 #post_ 楼层时抛错（不静默返回主楼），且关闭内嵌时清空辅助外链。"""
+    from core.models import ForumParseError
+
+    no_cmt_topic = """
+    <!DOCTYPE html><html><body>
+      <div id="pageHeader"><h1>无评论话题</h1></div>
+      <div id="post_100" class="postTopic"><div class="topic_content">主楼正文</div></div>
+    </body></html>
+    """
+    no_cmt_blog = """
+    <!DOCTYPE html><html><body>
+      <div id="viewEntry"><h1 class="title">无评论日志</h1></div>
+      <div id="entry_content">日志全文</div>
+    </body></html>
+    """
+    parser_dummy = BangumiParser(None)  # type: ignore[arg-type]
+    with pytest.raises(ForumParseError):
+        parser_dummy._parse_topic_html(
+            no_cmt_topic, sub_type="group_topic", tid="1", target_pid="99999"
+        )
+    with pytest.raises(ForumParseError):
+        parser_dummy._parse_blog_html(no_cmt_blog, tid="2", target_pid="99999")
+
+    mocked = MockHttpRouter()
+    mocked.get("https://bangumi.tv/blog/337198", status=200, body=SAMPLE_BLOG_HTML)
+    async with aiohttp.ClientSession(middlewares=[mocked.middleware]) as session:
+        parser = BangumiParser(session)
+        link_blog = parse_forum_url("https://bangumi.tv/blog/337198")
+        assert link_blog is not None
+        res_no_embed = await parser.parse_thread(link_blog, embed_images=False)
+        assert all(rx.emoji_url == "" for rx in res_no_embed.reactions)
+        assert all(rs.cover == "" for rs in res_no_embed.related_subjects)

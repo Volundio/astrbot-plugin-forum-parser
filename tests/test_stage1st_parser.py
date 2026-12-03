@@ -1128,3 +1128,99 @@ async def test_s1_kawaiidora_s1emoticon_local_smiley_cache_and_rendering(tmp_pat
     assert len(zip_reqs) == 1
     smiley_net_reqs = [r for r in mocked.requests if "/smiley/" in r[1]]
     assert len(smiley_net_reqs) == 0
+
+
+@pytest.mark.asyncio
+async def test_s1_stray_div_in_td_credential_hot_reload_and_waf_long_thread_floor() -> None:
+    """验证：
+    1. Discuz <td id="postmessage_..."> 内部出现孤立 </div> 不会越级截断楼层后半段正文；
+    2. WebUI 原地修改配置字典中的账号密码后，update_config 能正确清空旧内存 sid 缓存；
+    3. 网页端处于 ESA WAF 拦截时，超过 7 页的热门长专楼 findpost 能优先检索最新页命中新回复。
+    """
+    from core.html_sanitizer import parse_html
+
+    stray_div_html = """
+    <html><body><div id="postlist"><div id="post_101">
+      <div class="pi"><strong><a id="postnum101">楼主</a></strong>
+        <div class="authi"><a href="space-uid-77.html" class="xw1">真实楼主</a></div>
+      </div>
+      <table><tr><td><div class="pcb"><div class="t_fsz">
+        <table><tr><td id="postmessage_101">
+          前半段正文</div>后半段关键结论 <a href="space-uid-88.html" class="xw1">正文内干扰链接</a>
+        </td></tr></table>
+      </div></div></td></tr></table>
+    </div></div></body></html>
+    """
+    doc = parse_html(stray_div_html)
+    post_div = doc.find_first(id_exact="post_101")
+    assert post_div is not None
+    details = Stage1stParser._extract_post_details_from_div(post_div)
+    assert details["author"] == "真实楼主"
+    assert "前半段正文" in details["raw_html"] and "后半段关键结论" in details["raw_html"]
+
+    # 验证原地修改配置字典 + WAF 长专楼 (50页) 最新页检索
+    shared_cfg = {"enabled": True, "username": "old_u", "password": "old_p", "app_sid": "old_sid"}
+    mocked = MockHttpRouter()
+    mocked.post(
+        "https://app.stage1st.com/2b/api/app/thread",
+        status=200,
+        payload={"code": 200, "data": {"tid": 2281194, "subject": "长专楼测试", "authorid": 1}},
+    )
+    # 第 1 页未命中目标 pid，返回 totalCount=1985 (共 50 页)
+    mocked.post(
+        "https://app.stage1st.com/2b/api/app/thread/page",
+        status=200,
+        payload={
+            "code": 200,
+            "data": {
+                "pageNo": 1,
+                "pageSize": 40,
+                "totalCount": 1985,
+                "list": [{"pid": 1, "position": 1, "message": "1L"}],
+            },
+        },
+    )
+    # 随后优先扫描第 50 页立即命中最新回复 pid=70999888
+    mocked.post(
+        "https://app.stage1st.com/2b/api/app/thread/page",
+        status=200,
+        payload={
+            "code": 200,
+            "data": {
+                "pageNo": 50,
+                "pageSize": 40,
+                "totalCount": 1985,
+                "list": [
+                    {
+                        "pid": 70999888,
+                        "position": 1985,
+                        "author": "专楼坛友",
+                        "authorid": 2333,
+                        "dateline": 1796000500,
+                        "message": "第50页最新楼层发言内容",
+                    }
+                ],
+            },
+        },
+    )
+
+    async with aiohttp.ClientSession(middlewares=[mocked.middleware]) as sess:
+        parser = Stage1stParser(sess, config=shared_cfg)
+        parser._mem_app_sid = "stale_cached_sid"
+        # 模拟框架原地修改同一个 dict 引用
+        shared_cfg["app_sid"] = "fresh_manual_sid"
+        parser.update_config(shared_cfg)
+        assert parser._mem_app_sid == ""
+
+        parser._mark_web_waf_blocked()
+        floor_link = ForumLink(
+            forum=ForumType.STAGE1ST,
+            tid="2281194",
+            pid="70999888",
+            original_url="https://stage1st.com/2b/forum.php?mod=redirect&goto=findpost&ptid=2281194&pid=70999888",
+            canonical_url="https://stage1st.com/2b/forum.php?mod=redirect&goto=findpost&ptid=2281194&pid=70999888",
+        )
+        res = await parser.parse_thread(floor_link, embed_images=False)
+        assert res.is_main_post is False
+        assert res.floor_label == "1985楼"
+        assert "第50页最新楼层发言内容" in res.content_html

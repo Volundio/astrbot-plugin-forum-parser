@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -58,23 +59,39 @@ else:
 MANUAL_CMD_NAMES = ("forum_parse", "解析帖子", "帖子解析")
 EXTRA_TEMP_SCOPES_KEY = "_forum_parser_temp_scopes"
 GC_INTERVAL_SECONDS = 60.0
+_MISSING = object()
+
+
+def _cfg_int(cfg: dict[str, Any], key: str, default: int) -> int:
+    val = cfg.get(key)
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _is_manual_cmd_text(message_str: str) -> bool:
-    """判断消息文本是否为插件自身的手动解析指令，避免与自动监听重复触发。"""
-    stripped = (message_str or "").strip().lstrip("/!！.")
+    """判断消息文本是否为插件自身的手动解析指令（兼容 Telegram @BotName 后缀），避免与自动监听重复触发。"""
+    stripped = (message_str or "").strip().lstrip("/!！.。")
     if not stripped:
         return False
     first_token = stripped.split(maxsplit=1)[0].lower()
-    return first_token in MANUAL_CMD_NAMES
+    cmd_head = first_token.split("@", 1)[0]
+    return cmd_head in MANUAL_CMD_NAMES
 
 
 def _estimate_parsed_thread_bytes(t: ParsedThread) -> int:
+    aux_img_bytes = sum(len(rx.emoji_url) for rx in t.reactions) + sum(
+        len(rs.cover) for rs in t.related_subjects
+    )
     return (
         len(t.content_html)
         + len(t.bmo_script_html)
         + len(t.author_avatar)
         + len(t.group_icon)
+        + aux_img_bytes
         + len(t.title)
         + 512
     )
@@ -187,7 +204,7 @@ class ForumParserPlugin(Star):
         self._cooldown = CooldownTracker()
 
         parse_opts = self._get_sub_cfg("parse_options")
-        max_conc = int(parse_opts.get("max_concurrent_tasks", 2))
+        max_conc = _cfg_int(parse_opts, "max_concurrent_tasks", 2)
         self._task_limiter = BoundedTaskLimiter(max_concurrent=max_conc, max_waiting=6)
 
         self._http_session: aiohttp.ClientSession | None = None
@@ -213,8 +230,8 @@ class ForumParserPlugin(Star):
     async def _kv_get(self, key: str, default: Any = None) -> Any:
         if hasattr(self, "get_kv_data"):
             try:
-                val = await self.get_kv_data(key, default)
-                if val is not None:
+                val = await self.get_kv_data(key, _MISSING)
+                if val is not _MISSING and val is not None:
                     return val
             except Exception:
                 pass
@@ -243,11 +260,11 @@ class ForumParserPlugin(Star):
         onebot_opts = self._get_sub_cfg("onebot_options")
         tg_opts = self._get_sub_cfg("telegram_options")
         self._task_limiter.update_limits(
-            max_concurrent=int(parse_opts.get("max_concurrent_tasks", 2)),
+            max_concurrent=_cfg_int(parse_opts, "max_concurrent_tasks", 2),
             max_waiting=6,
         )
-        fwd_total_mb = max(5, int(onebot_opts.get("forward_max_total_images_mb", 50)))
-        tg_total_mb = max(5, int(tg_opts.get("upload_max_total_images_mb", 50)))
+        fwd_total_mb = max(5, _cfg_int(onebot_opts, "forward_max_total_images_mb", 50))
+        tg_total_mb = max(5, _cfg_int(tg_opts, "upload_max_total_images_mb", 50))
         self._temp_mgr.max_dir_bytes = max(
             160 * 1024 * 1024,
             (2 * max(fwd_total_mb, tg_total_mb) + 64) * 1024 * 1024,
@@ -455,12 +472,12 @@ class ForumParserPlugin(Star):
             )
 
         include_post_imgs = bool(onebot_opts.get("forward_include_images", True))
-        max_forward_imgs = int(onebot_opts.get("forward_max_images", 20))
+        max_forward_imgs = _cfg_int(onebot_opts, "forward_max_images", 20)
         forward_single_bytes = (
-            max(1, int(onebot_opts.get("forward_max_single_image_mb", 10))) * 1024 * 1024
+            max(1, _cfg_int(onebot_opts, "forward_max_single_image_mb", 10)) * 1024 * 1024
         )
         forward_total_bytes = (
-            max(1, int(onebot_opts.get("forward_max_total_images_mb", 50))) * 1024 * 1024
+            max(1, _cfg_int(onebot_opts, "forward_max_total_images_mb", 50)) * 1024 * 1024
         )
         if include_post_imgs and parsed_thread.post_image_urls and max_forward_imgs > 0:
             if parsed_thread.forum == ForumType.STAGE1ST and self._s1_parser is not None:
@@ -537,36 +554,36 @@ class ForumParserPlugin(Star):
 
             render_opts = self._get_sub_cfg("render_options")
             embed_images = bool(render_opts.get("embed_images", True))
-            max_inline_images = int(render_opts.get("max_inline_images", 15))
+            max_inline_images = _cfg_int(render_opts, "max_inline_images", 15)
             enable_length_limit = bool(render_opts.get("enable_length_limit", False))
-            max_content_chars = int(render_opts.get("max_content_chars", 15000))
+            max_content_chars = _cfg_int(render_opts, "max_content_chars", 15000)
             inline_single_bytes = (
-                max(1, int(render_opts.get("max_inline_single_mb", 6))) * 1024 * 1024
+                max(1, _cfg_int(render_opts, "max_inline_single_mb", 6)) * 1024 * 1024
             )
             inline_total_bytes = (
-                max(1, int(render_opts.get("max_inline_total_mb", 12))) * 1024 * 1024
+                max(1, _cfg_int(render_opts, "max_inline_total_mb", 12)) * 1024 * 1024
             )
 
             onebot_opts = self._get_sub_cfg("onebot_options")
             use_onebot_forward = bool(onebot_opts.get("use_forward", True))
             forward_single_bytes = (
-                max(1, int(onebot_opts.get("forward_max_single_image_mb", 10))) * 1024 * 1024
+                max(1, _cfg_int(onebot_opts, "forward_max_single_image_mb", 10)) * 1024 * 1024
             )
             forward_total_bytes = (
-                max(1, int(onebot_opts.get("forward_max_total_images_mb", 50))) * 1024 * 1024
+                max(1, _cfg_int(onebot_opts, "forward_max_total_images_mb", 50)) * 1024 * 1024
             )
 
             tg_opts = self._get_sub_cfg("telegram_options")
             tg_mode = str(tg_opts.get("delivery_mode") or "telegraph").strip().lower()
             use_telegraph = platform_name == "telegram" and tg_mode == "telegraph"
-            tg_max_images = int(tg_opts.get("max_upload_images", 25))
+            tg_max_images = _cfg_int(tg_opts, "max_upload_images", 25)
             tg_upload_url = str(tg_opts.get("image_upload_url") or DEFAULT_SDA1_UPLOAD_URL).strip()
             tg_fallback_to_image = bool(tg_opts.get("fallback_to_image", True))
             tg_single_bytes = (
-                max(1, int(tg_opts.get("upload_max_single_image_mb", 10))) * 1024 * 1024
+                max(1, _cfg_int(tg_opts, "upload_max_single_image_mb", 10)) * 1024 * 1024
             )
             tg_total_bytes = (
-                max(1, int(tg_opts.get("upload_max_total_images_mb", 50))) * 1024 * 1024
+                max(1, _cfg_int(tg_opts, "upload_max_total_images_mb", 50)) * 1024 * 1024
             )
 
             if link.forum == ForumType.STAGE1ST:
@@ -715,6 +732,9 @@ class ForumParserPlugin(Star):
                                 parsed_thread,
                                 content_html=p_html,
                                 floor_label=f"{parsed_thread.display_floor_badge} · {p_idx}/{total_pages}",
+                                omitted_images_count=(
+                                    parsed_thread.omitted_images_count if is_last_page else 0
+                                ),
                                 rates=parsed_thread.rates if is_last_page else [],
                                 reactions=parsed_thread.reactions if is_last_page else [],
                                 related_subjects=(
@@ -757,13 +777,14 @@ class ForumParserPlugin(Star):
                     )
                     # Telegram 长图模式（或 Telegraph 失败兜底）：仅推送单张完整长图，固定走无损文件形式 (Send as File)
                     ext = "png" if render_res.mime_type == "image/png" else "jpg"
-                    tid_part = parsed_thread.tid or link.tid
+                    tid_part = re.sub(r"[^A-Za-z0-9_-]", "", str(parsed_thread.tid or link.tid))
+                    pid_part = re.sub(r"[^A-Za-z0-9_-]", "", str(parsed_thread.pid or ""))
                     floor_suffix = (
-                        f"_p{parsed_thread.pid}"
-                        if (not parsed_thread.is_main_post and parsed_thread.pid)
+                        f"_p{pid_part}"
+                        if (not parsed_thread.is_main_post and pid_part)
                         else (f"_f{link.floor_hint}" if link.floor_hint > 0 else "")
                     )
-                    fname = f"{link.forum.value}_{tid_part}{floor_suffix}.{ext}"
+                    fname = f"{link.forum.value}_{tid_part or 'post'}{floor_suffix}.{ext}"
                     msg_result = event.chain_result(
                         [Comp.File(name=fname, file=render_res.image_path)]
                     )
@@ -786,6 +807,10 @@ class ForumParserPlugin(Star):
                     parsed_thread.bmo_script_html = ""
                     parsed_thread.author_avatar = ""
                     parsed_thread.group_icon = ""
+                    for rx in parsed_thread.reactions:
+                        rx.emoji_url = ""
+                    for rs in parsed_thread.related_subjects:
+                        rs.cover = ""
 
                 return msg_result
             except BaseException:
@@ -835,7 +860,7 @@ class ForumParserPlugin(Star):
             )
             return
 
-        for link in links[: max(1, int(parse_opts.get("max_links_per_message", 2)))]:
+        for link in links[: max(1, _cfg_int(parse_opts, "max_links_per_message", 2))]:
             temp_scope = self._temp_mgr.create_scope()
             try:
                 msg_res = await self._parse_and_render_link(
@@ -881,8 +906,8 @@ class ForumParserPlugin(Star):
         if not links:
             return
 
-        max_links = max(1, int(parse_opts.get("max_links_per_message", 2)))
-        cooldown_sec = max(0, int(parse_opts.get("cooldown_seconds", 30)))
+        max_links = max(1, _cfg_int(parse_opts, "max_links_per_message", 2))
+        cooldown_sec = max(0, _cfg_int(parse_opts, "cooldown_seconds", 30))
         send_error_hint = bool(parse_opts.get("send_error_hint", False))
         session_key = str(
             getattr(event, "unified_msg_origin", None)
@@ -907,10 +932,12 @@ class ForumParserPlugin(Star):
                 msg_res = await self._parse_and_render_link(event, link, temp_scope)
                 yield msg_res
             except (ForumLoginRequiredError, ForumParseError) as e:
+                self._cooldown.unmark(session_key, link.forum, link.target_id)
                 logger.warning(f"自动解析论坛帖子失败 ({link.canonical_url}): {e}")
                 if send_error_hint:
                     yield event.plain_result(f"[{link.forum.display_name}] {e}")
             except Exception as e:
+                self._cooldown.unmark(session_key, link.forum, link.target_id)
                 logger.exception(f"自动解析渲染论坛帖子异常 ({link.canonical_url}): {e}")
                 if send_error_hint:
                     yield event.plain_result(f"[{link.forum.display_name}] 渲染图片失败：{e}")

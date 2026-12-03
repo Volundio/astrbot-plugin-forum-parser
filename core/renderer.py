@@ -33,6 +33,15 @@ SCALE_FACTOR_VALUES = {
 }
 
 
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def load_forum_card_template() -> str:
     return TEMPLATE_PATH.read_text(encoding="utf-8")
 
@@ -90,8 +99,10 @@ def inspect_image_dimensions(file_path: str) -> tuple[int, int, str]:
                     if not marker:
                         break
                     m_byte = marker[0]
-                    if m_byte in {0xD8, 0xD9} or (0xD0 <= m_byte <= 0xD7):
+                    if m_byte in {0x01, 0xD8, 0xD9} or (0xD0 <= m_byte <= 0xD7):
                         continue
+                    if m_byte == 0xDA:
+                        break
                     seg_len_bytes = f.read(2)
                     if len(seg_len_bytes) < 2:
                         break
@@ -149,7 +160,7 @@ def build_template_payload(
         else:
             theme_key = "nga"
 
-    viewport_width = int(opts.get("viewport_width") or 780)
+    viewport_width = _safe_int(opts.get("viewport_width"), 780)
     viewport_width = max(480, min(1400, viewport_width))
 
     scale_level = str(opts.get("device_scale_factor") or "high").lower()
@@ -161,11 +172,11 @@ def build_template_payload(
     if img_fmt not in {"jpeg", "png"}:
         img_fmt = "jpeg"
 
-    jpeg_quality = int(opts.get("jpeg_quality") or 90)
+    jpeg_quality = _safe_int(opts.get("jpeg_quality"), 90)
     jpeg_quality = max(40, min(100, jpeg_quality))
 
     enable_length_limit = bool(opts.get("enable_length_limit", False))
-    raw_max_height = int(opts.get("max_card_height_px") or 0)
+    raw_max_height = _safe_int(opts.get("max_card_height_px"), 0)
     max_body_height_px = 0
     if enable_length_limit and raw_max_height > 0:
         # 仅受限于 Chromium Skia 纹理高度安全边界（约 30000 物理像素），不再迁就 10000px 普通图片限制
@@ -416,7 +427,7 @@ class ForumCardRenderer:
     ) -> RenderResult:
         """将 ParsedThread 渲染为本地图片文件并返回 RenderResult（超限或 413 时自动降级重绘）。"""
         base_opts = dict(render_options or {})
-        max_rendered_mb = int(base_opts.get("max_rendered_card_mb") or 15)
+        max_rendered_mb = _safe_int(base_opts.get("max_rendered_card_mb"), 15)
         max_rendered_bytes = (
             max_rendered_mb * 1024 * 1024 if max_rendered_mb > 0 else MAX_RENDERED_IMAGE_BYTES
         )

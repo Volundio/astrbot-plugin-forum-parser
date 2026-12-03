@@ -320,3 +320,33 @@ async def test_s1_discuz_signed_attr_and_403_fallback_plus_sda1_reuse_and_prewar
         "https://p.sda1.dev/19/existinghash/already_hosted.jpg",
     ]
     assert not (tmp_path / "tg_pub_s1").exists()
+
+
+def test_telegraph_oversize_single_block_and_br_long_post_splitting() -> None:
+    """验证以 <br/> 分隔的超长 S1/NGA 帖子及无换行单一大节点均能安全切分至 54KB 以内，避免触发 CONTENT_TOO_BIG。"""
+    from core.telegraph_publisher import (
+        MAX_TELEGRAPH_CONTENT_BYTES,
+        convert_html_to_telegraph_nodes,
+    )
+
+    long_br_html = "<br />".join(
+        ["这是一段以br换行分隔的超长论坛主楼正文内容用于验证自动分段与分页" * 4] * 320
+    )
+    br_nodes = convert_html_to_telegraph_nodes(long_br_html)
+    br_pages = _split_nodes_by_byte_budget(br_nodes)
+    assert len(br_pages) >= 3
+    for page in br_pages:
+        assert (
+            len(json.dumps(page, ensure_ascii=False).encode("utf-8")) <= MAX_TELEGRAPH_CONTENT_BYTES
+        )
+
+    giant_wall = [
+        {"tag": "p", "children": ["连续无换行超长段落测试文本" * 3500]},
+        {"tag": "pre", "children": [("const line = '超长代码块测试';\n") * 2600]},
+    ]
+    wall_pages = _split_nodes_by_byte_budget(giant_wall)
+    assert len(wall_pages) >= 4
+    for page in wall_pages:
+        assert (
+            len(json.dumps(page, ensure_ascii=False).encode("utf-8")) <= MAX_TELEGRAPH_CONTENT_BYTES
+        )

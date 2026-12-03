@@ -15,6 +15,7 @@ import aiohttp
 from astrbot.api import logger
 
 from .io_guard import (
+    ResponseTooLargeError,
     mime_to_ext,
     sniff_image_mime,
     sniff_known_raster_mime,
@@ -196,7 +197,7 @@ LIGHT_SPOILER_COLORS = frozenset(
 )
 
 HIDDEN_STYLE_RE = re.compile(
-    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:px|pt|em|rem|%)?\b)",
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\.0+)?(?:(?:px|pt|em|rem)\b|%|(?![0-9.a-zA-Z%])))",
     re.IGNORECASE,
 )
 
@@ -336,7 +337,8 @@ class _MiniTreeBuilder(HTMLParser):
     """宽容型 HTML 解析器，支持真实论坛页面中常见的未闭合标签。"""
 
     # 同级自动闭合标签规则
-    AUTO_CLOSE_ON_SAME = frozenset({"li", "dt", "dd", "p", "tr", "td", "th", "option"})
+    AUTO_CLOSE_ON_SAME = frozenset({"li", "dt", "dd", "p", "tr", "td", "th", "option", "a"})
+    TABLE_SCOPE_TAGS = frozenset({"table", "tbody", "thead", "tfoot", "tr", "td", "th"})
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -372,10 +374,16 @@ class _MiniTreeBuilder(HTMLParser):
         t = tag.lower()
         if t in VOID_ELEMENTS:
             return
-        # 向上回溯最近匹配的开始标签（最多回溯 8 层防止异常闭合破坏全局树）
+        is_table_tag = t in self.TABLE_SCOPE_TAGS
         for idx in range(len(self._stack) - 1, 0, -1):
-            if self._stack[idx].tag == t:
+            cur_tag = self._stack[idx].tag
+            if cur_tag == t:
                 del self._stack[idx:]
+                return
+            # 遵循 HTML5 表格单元格作用域边界，防止正文 <td> 内孤立闭合标签（如 </div>）越级破坏外层楼层树
+            if not is_table_tag and cur_tag in self.TABLE_SCOPE_TAGS:
+                return
+            if is_table_tag and cur_tag == "table" and t != "table":
                 return
 
     def handle_data(self, data: str) -> None:
@@ -396,8 +404,36 @@ def parse_html(raw_html: str) -> MiniNode:
     return builder.root
 
 
+def _strip_css_important(raw_val: str) -> str:
+    return re.sub(r"\s*!important\s*$", "", (raw_val or "").strip(), flags=re.IGNORECASE)
+
+
 def _normalize_color_token(raw_color: str) -> str:
-    return re.sub(r"\s+", "", (raw_color or "").strip().lower())
+    return re.sub(r"\s+", "", _strip_css_important(raw_color).lower())
+
+
+def _parse_rgb_components(norm_color: str) -> tuple[int, int, int] | None:
+    if not norm_color:
+        return None
+    if norm_color.startswith("#"):
+        hex_part = norm_color[1:]
+        if len(hex_part) == 3 and all(c in "0123456789abcdef" for c in hex_part):
+            return (
+                int(hex_part[0] * 2, 16),
+                int(hex_part[1] * 2, 16),
+                int(hex_part[2] * 2, 16),
+            )
+        if len(hex_part) == 6 and all(c in "0123456789abcdef" for c in hex_part):
+            return (
+                int(hex_part[0:2], 16),
+                int(hex_part[2:4], 16),
+                int(hex_part[4:6], 16),
+            )
+        return None
+    m_rgb = re.match(r"^rgba?\((\d{1,3}),(\d{1,3}),(\d{1,3})(?:,[0-9.]+)?\)$", norm_color)
+    if m_rgb:
+        return int(m_rgb.group(1)), int(m_rgb.group(2)), int(m_rgb.group(3))
+    return None
 
 
 def _is_spoiler_color(fg_color: str, bg_color: str = "") -> bool:
@@ -407,7 +443,13 @@ def _is_spoiler_color(fg_color: str, bg_color: str = "") -> bool:
         return False
     if bg and fg == bg:
         return True
-    return fg in LIGHT_SPOILER_COLORS
+    if fg in LIGHT_SPOILER_COLORS:
+        return True
+    if not bg or bg in LIGHT_SPOILER_COLORS:
+        rgb = _parse_rgb_components(fg)
+        if rgb is not None and rgb[0] >= 235 and rgb[1] >= 235 and rgb[2] >= 220:
+            return True
+    return False
 
 
 def _is_safe_http_url(url: str) -> bool:
@@ -737,15 +779,15 @@ def _sanitize_node_tree(node: MiniNode, base_url: str) -> list[MiniNode]:
         return [MiniNode(tag="span", children=clean_children)]
 
     # 处理 <font> 或带颜色/装饰样式的 <span>（自动识别反白与 Bangumi mask 剧透文字并展开）
-    fg_color = node.get_attr("color")
+    fg_color = _strip_css_important(node.get_attr("color"))
     bg_color = ""
     if raw_style:
         m_fg = STYLE_COLOR_RE.search(raw_style)
         if m_fg and not fg_color:
-            fg_color = m_fg.group(1).strip()
+            fg_color = _strip_css_important(m_fg.group(1))
         m_bg = STYLE_BG_COLOR_RE.search(raw_style)
         if m_bg:
-            bg_color = m_bg.group(1).strip()
+            bg_color = _strip_css_important(m_bg.group(1))
 
     if tag == "font" or (
         tag == "span" and (fg_color or bg_color or raw_style or "text_mask" in node_classes)
@@ -980,9 +1022,7 @@ async def _fetch_image_as_data_uri(
                     cl_hdr = resp.headers.get("Content-Length")
                     if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > max_bytes:
                         last_reason = f"图片体积 ({int(cl_hdr)} bytes) 超过内联预算"
-                        if error_out is not None:
-                            error_out.append(last_reason)
-                        return None
+                        break
 
                     ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                     if _is_rejected_non_image_ctype(ctype):
@@ -991,15 +1031,17 @@ async def _fetch_image_as_data_uri(
 
                     chunks: list[bytes] = []
                     total = 0
+                    oversize_stream = False
                     async for chunk in resp.content.iter_chunked(32768):
                         total += len(chunk)
                         if total > max_bytes:
                             chunks.clear()
                             last_reason = f"图片体积超过内联上限 ({max_bytes} bytes)"
-                            if error_out is not None:
-                                error_out.append(last_reason)
-                            return None
+                            oversize_stream = True
+                            break
                         chunks.append(chunk)
+                    if oversize_stream:
+                        break
 
                     raw = b"".join(chunks)
                     chunks.clear()
@@ -1487,13 +1529,11 @@ async def _stream_single_image_to_scope(
                         await asyncio.to_thread(os.replace, dest, renamed)
                         dest = renamed
                     return dest, written
-            except ValueError as ve:
+            except (ResponseTooLargeError, ValueError) as ve:
                 if dest is not None:
                     await asyncio.to_thread(dest.unlink, True)
                 last_reason = str(ve) or "图片超出体积上限"
-                if error_out is not None:
-                    error_out.append(last_reason)
-                return None, 0
+                break
             except aiohttp.ClientConnectorDNSError as dns_err:
                 if dest is not None:
                     await asyncio.to_thread(dest.unlink, True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -115,13 +116,21 @@ class TempFileManager:
         self.max_dir_files = max_dir_files
         self.max_dir_bytes = max_dir_bytes
         self._tracked: dict[Path, float] = {}
+        self._lock = threading.Lock()
 
     @property
     def tracked_count(self) -> int:
-        return len(self._tracked)
+        with self._lock:
+            return len(self._tracked)
 
     def create_scope(self) -> TempScope:
         return TempScope(self)
+
+    def _untrack_tree_locked(self, target: Path) -> None:
+        resolved = target.resolve(strict=False)
+        for tracked_p in list(self._tracked.keys()):
+            if tracked_p == resolved or tracked_p.is_relative_to(resolved):
+                self._tracked.pop(tracked_p, None)
 
     def register(self, file_path: str | Path | None) -> Path | None:
         """登记一个待清理的临时文件路径。"""
@@ -129,7 +138,8 @@ class TempFileManager:
             return None
         p = Path(file_path).resolve(strict=False)
         if _is_safe_managed_temp_path(p, self.temp_dir):
-            self._tracked[p] = time.monotonic()
+            with self._lock:
+                self._tracked[p] = time.monotonic()
             return p
         return None
 
@@ -169,7 +179,8 @@ class TempFileManager:
 
     def _resolve_and_remove_sync(self, raw_file_path: str | Path) -> bool:
         resolved = Path(raw_file_path).resolve(strict=False)
-        was_tracked = self._tracked.pop(resolved, None) is not None
+        with self._lock:
+            was_tracked = self._tracked.pop(resolved, None) is not None
         if not was_tracked and not _is_safe_managed_temp_path(resolved, self.temp_dir):
             return False
         return self._remove_file_sync(resolved)
@@ -181,16 +192,15 @@ class TempFileManager:
         return await asyncio.to_thread(self._resolve_and_remove_sync, file_path)
 
     def _cleanup_scope_sync(self, scope_dir: Path, external_files: list[Path]) -> None:
-        resolved_scope = scope_dir.resolve(strict=False)
-        for tracked_p in list(self._tracked.keys()):
-            if tracked_p == resolved_scope or tracked_p.is_relative_to(resolved_scope):
-                self._tracked.pop(tracked_p, None)
+        with self._lock:
+            self._untrack_tree_locked(scope_dir)
+            for ext_p in external_files:
+                self._tracked.pop(ext_p, None)
 
         if scope_dir.exists():
             shutil.rmtree(scope_dir, ignore_errors=True)
 
         for ext_p in external_files:
-            self._tracked.pop(ext_p, None)
             if _is_safe_managed_temp_path(ext_p, self.temp_dir):
                 try:
                     ext_p.unlink(missing_ok=True)
@@ -241,7 +251,8 @@ class TempFileManager:
                             shutil.rmtree(entry, ignore_errors=True)
                         else:
                             entry.unlink(missing_ok=True)
-                        self._tracked.pop(entry.resolve(strict=False), None)
+                        with self._lock:
+                            self._untrack_tree_locked(entry)
                         deleted += 1
                     else:
                         sz = _calc_entry_size_sync(entry)
@@ -263,7 +274,8 @@ class TempFileManager:
                         shutil.rmtree(victim, ignore_errors=True)
                     else:
                         victim.unlink(missing_ok=True)
-                    self._tracked.pop(victim.resolve(strict=False), None)
+                    with self._lock:
+                        self._untrack_tree_locked(victim)
                     deleted += 1
                 except OSError:
                     pass
@@ -284,10 +296,11 @@ class TempFileManager:
 
         now_mono = time.monotonic()
         expired_tracked: list[Path] = []
-        for p, created_at in list(self._tracked.items()):
-            if eff_age <= 0 or (now_mono - created_at) >= eff_age:
-                expired_tracked.append(p)
-                self._tracked.pop(p, None)
+        with self._lock:
+            for p, created_at in list(self._tracked.items()):
+                if eff_age <= 0 or (now_mono - created_at) >= eff_age:
+                    expired_tracked.append(p)
+                    self._tracked.pop(p, None)
 
         return await asyncio.to_thread(self._sweep_sync, expired_tracked, eff_age, eff_max)
 
@@ -299,8 +312,9 @@ class TempFileManager:
 
     async def purge_all(self) -> int:
         """无条件清空所有受追踪临时文件及临时目录（用于插件启动自检与停用卸载）。"""
-        all_tracked = list(self._tracked.keys())
-        self._tracked.clear()
+        with self._lock:
+            all_tracked = list(self._tracked.keys())
+            self._tracked.clear()
         return await asyncio.to_thread(self._purge_all_sync, all_tracked)
 
 

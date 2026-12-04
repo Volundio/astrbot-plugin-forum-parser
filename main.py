@@ -86,12 +86,20 @@ def _estimate_parsed_thread_bytes(t: ParsedThread) -> int:
     aux_img_bytes = sum(len(rx.emoji_url) for rx in t.reactions) + sum(
         len(rs.cover) for rs in t.related_subjects
     )
+    subj_bytes = 0
+    if t.subject_meta is not None:
+        subj_bytes = (
+            len(t.subject_meta.cover)
+            + len(t.subject_meta.summary)
+            + sum(len(ch.avatar) for ch in t.subject_meta.characters)
+        )
     return (
         len(t.content_html)
         + len(t.bmo_script_html)
         + len(t.author_avatar)
         + len(t.group_icon)
         + aux_img_bytes
+        + subj_bytes
         + len(t.title)
         + 512
     )
@@ -159,8 +167,10 @@ class ForumAutoLinkFilter(filter.CustomFilter):
             platform_name = _get_event_platform(event)
             # Bangumi 解析严格限定仅在 QQ OneBot (aiocqhttp) 平台生效，Telegram 等其他平台不触发
             enable_bgm = platform_name == "aiocqhttp"
+            enable_bgm_subject = True
             if enable_bgm and isinstance(cfg, dict) and isinstance(cfg.get("bangumi"), dict):
                 enable_bgm = bool(cfg["bangumi"].get("enabled", True))
+                enable_bgm_subject = bool(cfg["bangumi"].get("parse_subject", True))
 
             links = extract_forum_links_from_event(
                 event,
@@ -169,6 +179,7 @@ class ForumAutoLinkFilter(filter.CustomFilter):
                 enable_s1=True,
                 enable_nga=True,
                 enable_bangumi=enable_bgm,
+                enable_bangumi_subject=enable_bgm_subject,
             )
             return len(links) > 0
         except Exception:
@@ -418,30 +429,59 @@ class ForumParserPlugin(Star):
         raw_self_id = str(event.get_self_id() or "").strip()
         bot_uin = raw_self_id if raw_self_id.isdigit() else "10000"
 
-        title_line = (
-            f"[{parsed_thread.category}] {parsed_thread.title}"
-            if parsed_thread.category
-            else parsed_thread.title
-        )
         if (
             parsed_thread.forum == ForumType.BANGUMI
-            and parsed_thread.sub_type == "blog"
-            and parsed_thread.is_main_post
+            and parsed_thread.sub_type == "subject"
+            and parsed_thread.subject_meta is not None
         ):
-            author_part = f"作者：{parsed_thread.author}"
-            card_node_name = f"{parsed_thread.author} · 日志长评"
-        elif parsed_thread.is_main_post:
-            author_part = f"楼主：{parsed_thread.author}"
-            card_node_name = f"{parsed_thread.author} · 主楼长图"
+            sm = parsed_thread.subject_meta
+            cat_label = (
+                f"{sm.type_name} · {sm.platform}"
+                if sm.platform and sm.platform != sm.type_name
+                else sm.type_name
+            )
+            orig_suffix = (
+                f" ({sm.name_orig})"
+                if sm.name_cn and sm.name_orig and sm.name_orig != sm.name_cn
+                else ""
+            )
+            title_line = f"[{cat_label}] {parsed_thread.title}{orig_suffix}"
+            card_node_name = f"Bangumi · {sm.type_name}条目"
+            meta_parts = []
+            if sm.rating_total > 0 and sm.rating_score > 0:
+                rank_part = f"Rank #{sm.rating_rank} · " if sm.rating_rank > 0 else ""
+                meta_parts.append(f"⭐ {sm.rating_score:.1f} ({rank_part}{sm.rating_total}人评)")
+            else:
+                meta_parts.append("⭐ 暂无评分")
+            if sm.air_date:
+                meta_parts.append(f"日期：{sm.air_date}")
+            if sm.eps_label:
+                meta_parts.append(sm.eps_label)
         else:
-            author_part = f"发言：{parsed_thread.author}（{parsed_thread.display_floor_badge}）"
-            card_node_name = f"{parsed_thread.author} · {parsed_thread.display_floor_badge}"
+            title_line = (
+                f"[{parsed_thread.category}] {parsed_thread.title}"
+                if parsed_thread.category
+                else parsed_thread.title
+            )
+            if (
+                parsed_thread.forum == ForumType.BANGUMI
+                and parsed_thread.sub_type == "blog"
+                and parsed_thread.is_main_post
+            ):
+                author_part = f"作者：{parsed_thread.author}"
+                card_node_name = f"{parsed_thread.author} · 日志长评"
+            elif parsed_thread.is_main_post:
+                author_part = f"楼主：{parsed_thread.author}"
+                card_node_name = f"{parsed_thread.author} · 主楼长图"
+            else:
+                author_part = f"发言：{parsed_thread.author}（{parsed_thread.display_floor_badge}）"
+                card_node_name = f"{parsed_thread.author} · {parsed_thread.display_floor_badge}"
 
-        meta_parts = [author_part]
-        if parsed_thread.forum_name:
-            meta_parts.append(f"版块：{parsed_thread.forum_name}")
-        if parsed_thread.created_at:
-            meta_parts.append(parsed_thread.created_at)
+            meta_parts = [author_part]
+            if parsed_thread.forum_name:
+                meta_parts.append(f"版块：{parsed_thread.forum_name}")
+            if parsed_thread.created_at:
+                meta_parts.append(parsed_thread.created_at)
         summary_text = f"📌 {title_line}\n{'  |  '.join(meta_parts)}\n🔗 {parsed_thread.url}"
 
         nodes: list[Any] = [
@@ -509,10 +549,15 @@ class ForumParserPlugin(Star):
                     if hasattr(Comp.Image, "fromFileSystem")
                     else Comp.Image(file=file_path)
                 )
+                img_node_name = (
+                    "条目高清封面"
+                    if parsed_thread.sub_type == "subject" and total_imgs == 1
+                    else f"帖子配图 ({idx}/{total_imgs})"
+                )
                 nodes.append(
                     Comp.Node(
                         uin=bot_uin,
-                        name=f"帖子配图 ({idx}/{total_imgs})",
+                        name=img_node_name,
                         content=[img_seg],
                     )
                 )
@@ -720,7 +765,7 @@ class ForumParserPlugin(Star):
                 if platform_name == "aiocqhttp" and use_onebot_forward:
                     html_pages = (
                         [parsed_thread.content_html]
-                        if enable_length_limit
+                        if (enable_length_limit or parsed_thread.sub_type == "subject")
                         else split_html_into_card_pages(parsed_thread.content_html)
                     )
                     if len(html_pages) > 1:
@@ -811,6 +856,10 @@ class ForumParserPlugin(Star):
                         rx.emoji_url = ""
                     for rs in parsed_thread.related_subjects:
                         rs.cover = ""
+                    if parsed_thread.subject_meta is not None:
+                        parsed_thread.subject_meta.cover = ""
+                        for ch in parsed_thread.subject_meta.characters:
+                            ch.avatar = ""
 
                 return msg_result
             except BaseException:
@@ -831,6 +880,7 @@ class ForumParserPlugin(Star):
 
         platform_name = _get_event_platform(event)
         enable_bgm = bool(bgm_cfg.get("enabled", True)) and (platform_name == "aiocqhttp")
+        enable_bgm_subject = bool(bgm_cfg.get("parse_subject", True))
 
         links: list[ForumLink] = []
         if url:
@@ -840,6 +890,7 @@ class ForumParserPlugin(Star):
                 enable_s1=bool(s1_cfg.get("enabled", True)),
                 enable_nga=bool(nga_cfg.get("enabled", True)),
                 enable_bangumi=enable_bgm,
+                enable_bangumi_subject=enable_bgm_subject,
             )
             if single:
                 links.append(single)
@@ -852,6 +903,7 @@ class ForumParserPlugin(Star):
                 enable_s1=bool(s1_cfg.get("enabled", True)),
                 enable_nga=bool(nga_cfg.get("enabled", True)),
                 enable_bangumi=enable_bgm,
+                enable_bangumi_subject=enable_bgm_subject,
             )
 
         if not links:
@@ -892,6 +944,7 @@ class ForumParserPlugin(Star):
         enable_s1 = bool(s1_cfg.get("enabled", True))
         enable_nga = bool(nga_cfg.get("enabled", True))
         enable_bgm = bool(bgm_cfg.get("enabled", True)) and (platform_name == "aiocqhttp")
+        enable_bgm_subject = bool(bgm_cfg.get("parse_subject", True))
         if not enable_s1 and not enable_nga and not enable_bgm:
             return
 
@@ -902,6 +955,7 @@ class ForumParserPlugin(Star):
             enable_s1=enable_s1,
             enable_nga=enable_nga,
             enable_bangumi=enable_bgm,
+            enable_bangumi_subject=enable_bgm_subject,
         )
         if not links:
             return

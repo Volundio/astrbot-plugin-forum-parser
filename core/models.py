@@ -72,12 +72,67 @@ class ReactionItem:
 
 @dataclass
 class RelatedSubject:
-    """关联作品条目（用于 Bangumi 日志/条目讨论展示）。"""
+    """关联作品条目（用于 Bangumi 条目详情/日志/条目讨论展示）。"""
 
     subject_id: str
     title: str
     subtitle: str = ""
     cover: str = ""
+    relation: str = ""
+
+
+@dataclass
+class SubjectInfoboxItem:
+    """Bangumi 条目 Infobox 维基键值项。"""
+
+    key: str
+    value: str
+
+
+@dataclass
+class SubjectTagItem:
+    """Bangumi 条目标签项。"""
+
+    name: str
+    count: int = 0
+    is_meta: bool = False
+
+
+@dataclass
+class SubjectCharacterItem:
+    """Bangumi 条目登场角色与配音项。"""
+
+    character_id: str
+    name: str
+    role: str = ""
+    cv: str = ""
+    avatar: str = ""
+
+
+@dataclass
+class SubjectMeta:
+    """Bangumi 条目（书籍/动画/音乐/游戏/三次元）专属结构化数据。"""
+
+    subject_type: int = 2
+    type_name: str = "动画"
+    platform: str = ""
+    name_orig: str = ""
+    name_cn: str = ""
+    cover: str = ""
+    summary: str = ""
+    air_date: str = ""
+    eps_label: str = ""
+    nsfw: bool = False
+    series: bool = False
+    rating_score: float = 0.0
+    rating_label: str = ""
+    rating_rank: int = 0
+    rating_total: int = 0
+    rating_bars: list[tuple[int, int, float]] = field(default_factory=list)
+    collections: list[tuple[str, int]] = field(default_factory=list)
+    tags: list[SubjectTagItem] = field(default_factory=list)
+    infobox: list[SubjectInfoboxItem] = field(default_factory=list)
+    characters: list[SubjectCharacterItem] = field(default_factory=list)
 
 
 @dataclass
@@ -121,6 +176,7 @@ class ParsedThread:
     pre_downloaded_files: dict[int, str] = field(default_factory=dict)
     has_uninlined_images: bool = False
     bmo_script_html: str = ""
+    subject_meta: SubjectMeta | None = None
 
     @property
     def display_floor_badge(self) -> str:

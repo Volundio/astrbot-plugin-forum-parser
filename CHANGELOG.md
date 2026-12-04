@@ -2,6 +2,14 @@
 
 All notable changes to `astrbot_plugin_forum_parser` will be documented in this file.
 
+## [v0.5.0] - 2026-12-04
+
+### Added
+- **新增 Bangumi 作品条目详情（`/subject/{id}`）解析与专属卡片渲染**：
+  - 支持识别 `bangumi.tv` / `bgm.tv` / `chii.in` 三大域名的作品条目链接（涵盖书籍、动画、音乐、游戏、三次元五大分类），并支持在设置中通过 `bangumi.parse_subject` 独立开关及配置 `bangumi.access_token`（解锁受限 / NSFW 条目，令牌过期时公开条目自动降级无令牌重试）。
+  - 接入 Bangumi 官方 API v0（`GET /v0/subjects/{id}`、`/characters`、`/subjects`）并发获取条目全维数据：包括中/原名、海报封面、评分与全站排名、10~1 分投票分布柱状图、按媒介自适应的收藏状态统计（想看/想读/想听/想玩等）、元标签与热门标签、精简双列 Infobox 制作信息、登场角色与配音演员、以及关联作品条目。
+  - 新增专属条目卡片模板 `core/templates/bangumi_subject_card.html`（支持樱花粉自适应、极简浅色与深色主题）；在 QQ OneBot 合并转发模式下同步生成条目评分摘要并复用单次流式落盘的高清封面原图节点，Telegram 平台保持不触发。
+
 ## [v0.4.3] - 2026-12-04
 
 ### Fixed

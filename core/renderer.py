@@ -24,7 +24,18 @@ from .temp_manager import TempFileManager, TempScope
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "forum_card.html"
 BANGUMI_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "bangumi_card.html"
+BANGUMI_SUBJECT_TEMPLATE_PATH = (
+    Path(__file__).resolve().parent / "templates" / "bangumi_subject_card.html"
+)
 DEFAULT_ASTRBOT_T2I_ENDPOINT = "https://t2i.soulter.top/text2img"
+
+BGM_SUBJECT_TYPE_ICONS = {
+    1: "📚",
+    2: "🎬",
+    3: "🎵",
+    4: "🎮",
+    6: "📺",
+}
 
 SCALE_FACTOR_VALUES = {
     "normal": 1.0,
@@ -48,6 +59,10 @@ def load_forum_card_template() -> str:
 
 def load_bangumi_card_template() -> str:
     return BANGUMI_TEMPLATE_PATH.read_text(encoding="utf-8")
+
+
+def load_bangumi_subject_card_template() -> str:
+    return BANGUMI_SUBJECT_TEMPLATE_PATH.read_text(encoding="utf-8")
 
 
 def _inspect_file_meta(file_path: str) -> tuple[int, int, str, int]:
@@ -194,7 +209,9 @@ def build_template_payload(
     else:
         forum_badge = "NGA · 玩家社区"
 
-    if thread.sub_type == "blog":
+    if thread.sub_type == "subject":
+        sub_type_badge = "条目详情"
+    elif thread.sub_type == "blog":
         sub_type_badge = "日志 · 长评"
     elif thread.sub_type == "subject_topic":
         sub_type_badge = "条目讨论"
@@ -202,6 +219,55 @@ def build_template_payload(
         sub_type_badge = "小组话题"
     else:
         sub_type_badge = ""
+
+    subject_meta_payload: dict[str, Any] | None = None
+    if thread.subject_meta is not None:
+        sm = thread.subject_meta
+        disp_title = sm.name_cn or sm.name_orig or thread.title or "?"
+        disp_sub = (
+            sm.name_orig if (sm.name_cn and sm.name_orig and sm.name_orig != sm.name_cn) else ""
+        )
+        t_clean = disp_title.strip()
+        subject_meta_payload = {
+            "subject_type": sm.subject_type,
+            "type_name": sm.type_name,
+            "type_icon": BGM_SUBJECT_TYPE_ICONS.get(sm.subject_type, "🎬"),
+            "platform": sm.platform,
+            "name_orig": sm.name_orig,
+            "name_cn": sm.name_cn,
+            "display_title": disp_title,
+            "display_subtitle": disp_sub,
+            "title_initial": t_clean[0].upper() if t_clean else "?",
+            "cover": sm.cover,
+            "summary_paragraphs": [p.strip() for p in (sm.summary or "").split("\n") if p.strip()],
+            "air_date": sm.air_date,
+            "eps_label": sm.eps_label,
+            "nsfw": sm.nsfw,
+            "series": sm.series,
+            "rating_score": (
+                f"{sm.rating_score:.1f}" if sm.rating_total > 0 and sm.rating_score > 0 else ""
+            ),
+            "rating_label": sm.rating_label,
+            "rating_rank": sm.rating_rank,
+            "rating_total": sm.rating_total,
+            "rating_bars": [
+                {"score": s, "count": cnt, "pct": pct} for s, cnt, pct in sm.rating_bars
+            ],
+            "collections": [{"label": lbl, "count": cnt} for lbl, cnt in sm.collections],
+            "tags": [{"name": tg.name, "count": tg.count, "is_meta": tg.is_meta} for tg in sm.tags],
+            "infobox": [{"key": ib.key, "value": ib.value} for ib in sm.infobox],
+            "characters": [
+                {
+                    "character_id": ch.character_id,
+                    "name": ch.name,
+                    "initial": (ch.name.strip()[0].upper() if ch.name.strip() else "?"),
+                    "role": ch.role,
+                    "cv": ch.cv,
+                    "avatar": ch.avatar,
+                }
+                for ch in sm.characters
+            ],
+        }
 
     tmpl_data: dict[str, Any] = {
         "theme_key": theme_key,
@@ -248,10 +314,12 @@ def build_template_payload(
                 "title": rs.title,
                 "subtitle": rs.subtitle,
                 "cover": rs.cover,
+                "relation": rs.relation,
             }
             for rs in thread.related_subjects
         ],
         "bmo_script_html": thread.bmo_script_html,
+        "subject_meta": subject_meta_payload,
     }
 
     screenshot_options: dict[str, Any] = {
@@ -286,6 +354,7 @@ class ForumCardRenderer:
         self.temp_manager = temp_manager
         self._tmpl_str = load_forum_card_template()
         self._bgm_tmpl_str = load_bangumi_card_template()
+        self._bgm_subject_tmpl_str = load_bangumi_subject_card_template()
 
     def _resolve_effective_endpoint(
         self, plugin_t2i_endpoint: str = "", umo: str | None = None
@@ -432,7 +501,14 @@ class ForumCardRenderer:
             max_rendered_mb * 1024 * 1024 if max_rendered_mb > 0 else MAX_RENDERED_IMAGE_BYTES
         )
         stream_limit = max(MAX_RENDERED_IMAGE_BYTES, max_rendered_bytes)
-        selected_tmpl = self._bgm_tmpl_str if thread.forum == ForumType.BANGUMI else self._tmpl_str
+        if thread.forum == ForumType.BANGUMI and (
+            thread.sub_type == "subject" or thread.subject_meta is not None
+        ):
+            selected_tmpl = self._bgm_subject_tmpl_str
+        elif thread.forum == ForumType.BANGUMI:
+            selected_tmpl = self._bgm_tmpl_str
+        else:
+            selected_tmpl = self._tmpl_str
         effective_endpoint = self._resolve_effective_endpoint(plugin_t2i_endpoint, umo=umo)
 
         cur_thread = thread

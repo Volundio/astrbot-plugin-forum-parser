@@ -1,0 +1,913 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width={{ viewport_width }}, initial-scale=1.0" />
+  <meta id="astrbot-t2i-shiki-runtime" name="generator" content="astrbot-plugin-forum-parser-bangumi-subject" />
+  <style>
+    /* Bangumi 番组计划经典樱花粉主题 */
+    :root,
+    body[data-theme="bgm"] {
+      --bg-outer: #fdf3f5;
+      --bg-card: #ffffff;
+      --bg-subtle: #fff8fa;
+      --bg-muted-box: #fcf2f5;
+      --border-color: #f2dce2;
+      --border-strong: #e8c2cd;
+      --text-primary: #2b2327;
+      --text-secondary: #68555e;
+      --text-muted: #9b848e;
+      --accent: #e8749a;
+      --accent-strong: #d65580;
+      --accent-soft: #fde8ee;
+      --accent-text: #b83b66;
+      --badge-bg: linear-gradient(135deg, #f09199 0%, #e8749a 100%);
+      --badge-solid: #f09199;
+      --badge-fg: #ffffff;
+      --rank-bg: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+      --rank-fg: #ffffff;
+      --bar-track: #f5e4e9;
+      --bar-fill: linear-gradient(180deg, #f09199 0%, #e0638c 100%);
+      --shadow-card: 0 10px 30px rgba(232, 116, 154, 0.11);
+      --shadow-cover: 0 8px 22px rgba(43, 35, 39, 0.16);
+    }
+
+    /* 现代极简浅色主题 */
+    body[data-theme="light"] {
+      --bg-outer: #f1f5f9;
+      --bg-card: #ffffff;
+      --bg-subtle: #f8fafc;
+      --bg-muted-box: #f1f5f9;
+      --border-color: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text-primary: #1e293b;
+      --text-secondary: #64748b;
+      --text-muted: #94a3b8;
+      --accent: #e8749a;
+      --accent-strong: #be185d;
+      --accent-soft: #fce7f3;
+      --accent-text: #be185d;
+      --badge-bg: #1e293b;
+      --badge-solid: #1e293b;
+      --badge-fg: #ffffff;
+      --rank-bg: #d97706;
+      --rank-fg: #ffffff;
+      --bar-track: #e2e8f0;
+      --bar-fill: linear-gradient(180deg, #f472b6 0%, #db2777 100%);
+      --shadow-card: 0 10px 28px rgba(15, 23, 42, 0.08);
+      --shadow-cover: 0 8px 20px rgba(15, 23, 42, 0.14);
+    }
+
+    /* Bangumi 夜间深色主题 */
+    body[data-theme="dark"] {
+      --bg-outer: #111115;
+      --bg-card: #1a1a22;
+      --bg-subtle: #23232e;
+      --bg-muted-box: #262433;
+      --border-color: #302d3b;
+      --border-strong: #4a4257;
+      --text-primary: #ece9f0;
+      --text-secondary: #a89fb2;
+      --text-muted: #787082;
+      --accent: #f09199;
+      --accent-strong: #f6b0b8;
+      --accent-soft: #3a222c;
+      --accent-text: #f7b8c4;
+      --badge-bg: linear-gradient(135deg, #f09199 0%, #d65580 100%);
+      --badge-solid: #e8749a;
+      --badge-fg: #ffffff;
+      --rank-bg: linear-gradient(135deg, #f59e0b 0%, #b45309 100%);
+      --rank-fg: #ffffff;
+      --bar-track: #2e2b3b;
+      --bar-fill: linear-gradient(180deg, #f09199 0%, #d65580 100%);
+      --shadow-card: 0 12px 32px rgba(0, 0, 0, 0.42);
+      --shadow-cover: 0 10px 24px rgba(0, 0, 0, 0.48);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: {{ viewport_width }}px;
+      background-color: var(--bg-outer);
+      color: var(--text-primary);
+      font-family: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", "WenQuanYi Micro Hei", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .outer-wrap {
+      padding: 22px;
+      width: 100%;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 18px;
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+    }
+
+    .accent-ribbon {
+      height: 4px;
+      background: var(--badge-bg);
+    }
+
+    /* 顶部元信息导航栏 */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 13px 26px;
+      background: var(--bg-subtle);
+      border-bottom: 1px solid var(--border-color);
+    }
+
+    .topbar-left,
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .bgm-brand {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--badge-bg);
+      color: var(--badge-fg);
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+
+    .type-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 10px;
+      border-radius: 7px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+
+    .platform-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 7px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .nsfw-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 7px;
+      background: #fee2e2;
+      color: #b91c1c;
+      border: 1px solid #fca5a5;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+
+    body[data-theme="dark"] .nsfw-pill {
+      background: #450a0a;
+      color: #fca5a5;
+      border-color: #991b1b;
+    }
+
+    .subject-id-pill {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .stat-pill {
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+
+    /* 主视觉海报与评分看板区 */
+    .hero-section {
+      display: flex;
+      align-items: flex-start;
+      gap: 22px;
+      padding: 24px 26px 20px;
+      border-bottom: 1px dashed var(--border-color);
+    }
+
+    .cover-wrap {
+      width: 186px;
+      flex-shrink: 0;
+    }
+
+    .cover-img {
+      display: block;
+      width: 186px;
+      height: auto;
+      max-height: 280px;
+      object-fit: cover;
+      border-radius: 12px;
+      border: 1.5px solid var(--border-strong);
+      box-shadow: var(--shadow-cover);
+      background: var(--bg-subtle);
+    }
+
+    .cover-fallback {
+      width: 186px;
+      height: 254px;
+      border-radius: 12px;
+      background: var(--badge-bg);
+      color: var(--badge-fg);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      box-shadow: var(--shadow-cover);
+      padding: 16px;
+      text-align: center;
+    }
+
+    .cover-fallback-char {
+      font-size: 46px;
+      font-weight: 800;
+      line-height: 1;
+    }
+
+    .cover-fallback-sub {
+      font-size: 12.5px;
+      opacity: 0.9;
+      font-weight: 600;
+    }
+
+    .hero-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .title-group {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .subject-title {
+      margin: 0;
+      font-size: 23px;
+      font-weight: 800;
+      line-height: 1.36;
+      color: var(--text-primary);
+      word-break: break-word;
+    }
+
+    .subject-subtitle {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+      word-break: break-word;
+    }
+
+    /* 评分与 10~1 分分布图面板 */
+    .rating-panel {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 13px 16px;
+      border-radius: 12px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-color);
+    }
+
+    .rating-overview {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .score-row {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .score-num {
+      font-size: 34px;
+      font-weight: 800;
+      line-height: 1;
+      color: var(--accent-strong);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .score-unrated {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .score-word {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .rank-badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--rank-bg);
+      color: var(--rank-fg);
+      font-size: 11.5px;
+      font-weight: 800;
+      letter-spacing: 0.2px;
+    }
+
+    .rating-votes {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .histogram {
+      display: flex;
+      align-items: flex-end;
+      gap: 6px;
+      height: 62px;
+      flex: 1;
+      max-width: 260px;
+      padding-top: 4px;
+    }
+
+    .hist-col {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      height: 100%;
+    }
+
+    .hist-track {
+      width: 100%;
+      flex: 1;
+      background: var(--bar-track);
+      border-radius: 4px;
+      display: flex;
+      align-items: flex-end;
+      overflow: hidden;
+    }
+
+    .hist-bar {
+      width: 100%;
+      background: var(--bar-fill);
+      border-radius: 4px 4px 0 0;
+      min-height: 2px;
+    }
+
+    .hist-label {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      line-height: 1;
+    }
+
+    /* 收藏状态胶囊栏 */
+    .collection-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    .col-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--bg-muted-box);
+      border: 1px solid var(--border-color);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .col-chip strong {
+      color: var(--text-primary);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 通用分节样式 */
+    .section-block {
+      padding: 16px 26px;
+      border-bottom: 1px dashed var(--border-color);
+    }
+
+    .section-block:last-of-type {
+      border-bottom: none;
+    }
+
+    .section-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--accent-text);
+      margin: 0 0 10px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* 标签云 */
+    .tags-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    .tag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-color);
+      font-size: 12px;
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+
+    .tag-chip.meta-tag {
+      background: var(--accent-soft);
+      border-color: var(--border-strong);
+      color: var(--accent-text);
+      font-weight: 700;
+    }
+
+    .tag-cnt {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 剧情简介 */
+    .summary-body {
+      font-size: 14.5px;
+      line-height: 1.76;
+      color: var(--text-primary);
+      word-break: break-word;
+    }
+
+    .summary-body p {
+      margin: 0 0 9px;
+      text-indent: 0;
+    }
+
+    .summary-body p:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Infobox 双列键值网格 */
+    .infobox-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 14px;
+    }
+
+    .info-item {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-color);
+      font-size: 12.5px;
+      line-height: 1.48;
+      min-width: 0;
+    }
+
+    .info-key {
+      color: var(--text-secondary);
+      font-weight: 700;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .info-val {
+      color: var(--text-primary);
+      word-break: break-word;
+      min-width: 0;
+    }
+
+    /* 主要角色与声优网格 */
+    .char-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .char-card {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-color);
+      min-width: 0;
+    }
+
+    .char-avatar {
+      width: 44px;
+      height: 44px;
+      border-radius: 8px;
+      object-fit: cover;
+      object-position: top center;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
+      flex-shrink: 0;
+    }
+
+    .char-avatar-fallback {
+      width: 44px;
+      height: 44px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .char-info {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .char-name-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .char-name {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .char-role {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .char-cv {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* 关联作品条目网格 */
+    .related-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .related-card {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-color);
+      min-width: 0;
+    }
+
+    .related-cover {
+      width: 42px;
+      height: 58px;
+      border-radius: 6px;
+      object-fit: cover;
+      flex-shrink: 0;
+      border: 1px solid var(--border-color);
+      background: var(--bg-card);
+    }
+
+    .related-meta {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .related-rel {
+      display: inline-block;
+      align-self: flex-start;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+
+    .related-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .related-sub {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* 页脚 */
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 26px;
+      background: var(--bg-subtle);
+      border-top: 1px solid var(--border-color);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .footer-url {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .footer-brand {
+      white-space: nowrap;
+      flex-shrink: 0;
+      font-weight: 600;
+      color: var(--accent-text);
+    }
+  </style>
+</head>
+<body data-theme="{{ theme_key | e }}">
+  <div class="outer-wrap">
+    <div class="card">
+      <div class="accent-ribbon"></div>
+
+      <!-- 顶栏 -->
+      <div class="topbar">
+        <div class="topbar-left">
+          <span class="bgm-brand">{{ forum_badge | e }}</span>
+          <span class="type-pill">{{ subject_meta.type_icon | e }} {{ subject_meta.type_name | e }}</span>
+          {% if subject_meta.platform %}
+          <span class="platform-pill">{{ subject_meta.platform | e }}</span>
+          {% endif %}
+          {% if subject_meta.series %}
+          <span class="platform-pill">系列</span>
+          {% endif %}
+          {% if subject_meta.nsfw %}
+          <span class="nsfw-pill">🔞 NSFW</span>
+          {% endif %}
+          <span class="subject-id-pill">Subject #{{ tid | e }}</span>
+        </div>
+        <div class="topbar-right">
+          {% if subject_meta.air_date %}
+          <span class="stat-pill">📅 {{ subject_meta.air_date | e }}</span>
+          {% endif %}
+          {% if subject_meta.eps_label %}
+          <span class="stat-pill">{{ subject_meta.eps_label | e }}</span>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- 海报与核心评分看板 -->
+      <div class="hero-section">
+        <div class="cover-wrap">
+          {% if subject_meta.cover %}
+          <img class="cover-img" src="{{ subject_meta.cover | e }}" alt="{{ subject_meta.display_title | e }}" />
+          {% else %}
+          <div class="cover-fallback">
+            <div class="cover-fallback-char">{{ subject_meta.title_initial | e }}</div>
+            <div class="cover-fallback-sub">{{ subject_meta.type_name | e }}条目</div>
+          </div>
+          {% endif %}
+        </div>
+
+        <div class="hero-main">
+          <div class="title-group">
+            <h1 class="subject-title">{{ subject_meta.display_title | e }}</h1>
+            {% if subject_meta.display_subtitle %}
+            <div class="subject-subtitle">{{ subject_meta.display_subtitle | e }}</div>
+            {% endif %}
+          </div>
+
+          <!-- 评分与 10~1 分分布图 -->
+          <div class="rating-panel">
+            <div class="rating-overview">
+              <div class="score-row">
+                {% if subject_meta.rating_score %}
+                <span class="score-num">{{ subject_meta.rating_score | e }}</span>
+                {% if subject_meta.rating_label %}
+                <span class="score-word">{{ subject_meta.rating_label | e }}</span>
+                {% endif %}
+                {% else %}
+                <span class="score-unrated">暂无评分</span>
+                {% endif %}
+                {% if subject_meta.rating_rank > 0 %}
+                <span class="rank-badge">Rank #{{ subject_meta.rating_rank }}</span>
+                {% endif %}
+              </div>
+              <div class="rating-votes">
+                {% if subject_meta.rating_total > 0 %}
+                共 {{ subject_meta.rating_total }} 人参与评分
+                {% else %}
+                评分人数不足或尚未开分
+                {% endif %}
+              </div>
+            </div>
+
+            {% if subject_meta.rating_bars %}
+            <div class="histogram">
+              {% for b in subject_meta.rating_bars %}
+              <div class="hist-col">
+                <div class="hist-track">
+                  <div class="hist-bar" style="height: {{ b.pct }}%"></div>
+                </div>
+                <span class="hist-label">{{ b.score }}</span>
+              </div>
+              {% endfor %}
+            </div>
+            {% endif %}
+          </div>
+
+          <!-- 收藏状态统计 -->
+          {% if subject_meta.collections %}
+          <div class="collection-row">
+            {% for col in subject_meta.collections %}
+            <span class="col-chip">{{ col.label | e }} <strong>{{ col.count }}</strong></span>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- 标签区 -->
+      {% if subject_meta.tags %}
+      <div class="section-block">
+        <div class="section-title">🏷️ 常用标签</div>
+        <div class="tags-wrap">
+          {% for tg in subject_meta.tags %}
+          <span class="tag-chip{% if tg.is_meta %} meta-tag{% endif %}">
+            <span>{{ tg.name | e }}</span>
+            {% if tg.count > 0 %}
+            <span class="tag-cnt">{{ tg.count }}</span>
+            {% endif %}
+          </span>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      <!-- 简介区 -->
+      {% if subject_meta.summary_paragraphs %}
+      <div class="section-block">
+        <div class="section-title">📖 作品简介</div>
+        <div class="summary-body">
+          {% for para in subject_meta.summary_paragraphs %}
+          <p>{{ para | e }}</p>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      <!-- Infobox 制作与维基信息 -->
+      {% if subject_meta.infobox %}
+      <div class="section-block">
+        <div class="section-title">🗂️ 条目信息</div>
+        <div class="infobox-grid">
+          {% for item in subject_meta.infobox %}
+          <div class="info-item">
+            <span class="info-key">{{ item.key | e }}</span>
+            <span class="info-val">{{ item.value | e }}</span>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      <!-- 主要角色与配音 -->
+      {% if subject_meta.characters %}
+      <div class="section-block">
+        <div class="section-title">👥 主要角色</div>
+        <div class="char-grid">
+          {% for ch in subject_meta.characters %}
+          <div class="char-card">
+            {% if ch.avatar %}
+            <img class="char-avatar" src="{{ ch.avatar | e }}" alt="{{ ch.name | e }}" />
+            {% else %}
+            <div class="char-avatar-fallback">{{ ch.initial | e }}</div>
+            {% endif %}
+            <div class="char-info">
+              <div class="char-name-row">
+                <span class="char-name">{{ ch.name | e }}</span>
+                {% if ch.role %}
+                <span class="char-role">{{ ch.role | e }}</span>
+                {% endif %}
+              </div>
+              {% if ch.cv %}
+              <div class="char-cv">CV: {{ ch.cv | e }}</div>
+              {% endif %}
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      <!-- 关联作品 -->
+      {% if related_subjects %}
+      <div class="section-block">
+        <div class="section-title">🔗 关联条目</div>
+        <div class="related-grid">
+          {% for rs in related_subjects %}
+          <div class="related-card">
+            {% if rs.cover %}
+            <img class="related-cover" src="{{ rs.cover | e }}" alt="{{ rs.title | e }}" />
+            {% endif %}
+            <div class="related-meta">
+              {% if rs.relation %}
+              <span class="related-rel">{{ rs.relation | e }}</span>
+              {% endif %}
+              <div class="related-title">{{ rs.title | e }}</div>
+              {% if rs.subtitle %}
+              <div class="related-sub">{{ rs.subtitle | e }}</div>
+              {% endif %}
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      <!-- 页脚 -->
+      <div class="footer">
+        <div class="footer-url">{{ url | e }}</div>
+        <div class="footer-brand">Bangumi 番组计划 · Forum Parser</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -18,6 +18,7 @@ from core.renderer import (
     ForumCardRenderer,
     build_template_payload,
     load_bangumi_card_template,
+    load_bangumi_subject_card_template,
 )
 from core.temp_manager import TempFileManager
 from core.url_extractor import extract_forum_links_from_event, parse_forum_url
@@ -165,9 +166,23 @@ def test_parse_bangumi_urls_all_domains_and_exclusions() -> None:
     assert blog.target_id == "blog:337198"
     assert blog.canonical_url == "https://bangumi.tv/blog/337198"
 
-    # 普通条目详情页、章节页、用户主页不应触发解析
-    assert parse_forum_url("https://bangumi.tv/subject/506") is None
+    # 作品条目详情页（三大域名互通，且支持通过 enable_bangumi_subject 独立开关）
+    for host in ("bangumi.tv", "bgm.tv", "chii.in"):
+        subj = parse_forum_url(f"https://{host}/subject/400602")
+        assert subj is not None
+        assert subj.forum == ForumType.BANGUMI
+        assert subj.sub_type == "subject"
+        assert subj.tid == "400602"
+        assert subj.target_id == "subject:400602"
+        assert subj.canonical_url == "https://bangumi.tv/subject/400602"
+    assert (
+        parse_forum_url("https://bangumi.tv/subject/400602", enable_bangumi_subject=False) is None
+    )
+
+    # 章节页、角色页、用户主页与条目子标签页不应误触发解析
     assert parse_forum_url("https://bgm.tv/ep/12345") is None
+    assert parse_forum_url("https://bangumi.tv/character/86246") is None
+    assert parse_forum_url("https://bangumi.tv/subject/400602/ep") is None
     assert parse_forum_url("https://chii.in/user/550799") is None
 
 
@@ -559,3 +574,248 @@ async def test_bangumi_missing_comment_list_floor_link_raises_and_embed_false_cl
         res_no_embed = await parser.parse_thread(link_blog, embed_images=False)
         assert all(rx.emoji_url == "" for rx in res_no_embed.reactions)
         assert all(rs.cover == "" for rs in res_no_embed.related_subjects)
+
+
+@pytest.mark.asyncio
+async def test_bangumi_subject_v0_api_parse_template_and_onebot_forward(tmp_path: Path) -> None:
+    """验证通过 Bangumi 官方 API v0 解析作品条目信息（含评分柱状图、媒介自适应收藏状态、Infobox、角色声优、关联作品、Access Token 及专属模板合并转发）。"""
+    import main as plugin_pkg
+    from core.models import ForumLoginRequiredError, ForumParseError
+
+    subject_payload = {
+        "id": 400602,
+        "type": 2,
+        "platform": "TV",
+        "name": "葬送のフリーレン",
+        "name_cn": "葬送的芙莉莲",
+        "summary": "魔法使芙莉莲与勇者一行击败魔王后踏上旅途。\r\n五十年后再次踏上了解人类的旅程。",
+        "date": "2023-09-29",
+        "eps": 28,
+        "total_episodes": 36,
+        "volumes": 0,
+        "nsfw": False,
+        "series": False,
+        "images": {
+            "large": "https://lain.bgm.tv/pic/cover/l/13/c5/400602_ZI8Y9.jpg",
+            "medium": "https://lain.bgm.tv/r/800/pic/cover/l/13/c5/400602_ZI8Y9.jpg",
+            "common": "https://lain.bgm.tv/r/400/pic/cover/l/13/c5/400602_ZI8Y9.jpg",
+            "small": "https://lain.bgm.tv/r/200/pic/cover/l/13/c5/400602_ZI8Y9.jpg",
+        },
+        "meta_tags": ["TV", "奇幻", "漫画改"],
+        "tags": [
+            {"name": "治愈", "count": 8226},
+            {"name": "奇幻", "count": 6543},
+            {"name": "MADHouse", "count": 6260},
+        ],
+        "rating": {
+            "rank": 43,
+            "total": 37088,
+            "score": 8.5,
+            "count": {
+                "1": 129,
+                "2": 37,
+                "3": 53,
+                "4": 113,
+                "5": 365,
+                "6": 1125,
+                "7": 3809,
+                "8": 10796,
+                "9": 13104,
+                "10": 7557,
+            },
+        },
+        "collection": {
+            "wish": 7333,
+            "collect": 56607,
+            "doing": 11972,
+            "on_hold": 2111,
+            "dropped": 793,
+        },
+        "infobox": [
+            {"key": "中文名", "value": "葬送的芙莉莲"},
+            {
+                "key": "别名",
+                "value": [{"v": "Frieren: Beyond Journey's End"}, {"v": "Sousou no Frieren"}],
+            },
+            {"key": "话数", "value": "28"},
+            {"key": "导演", "value": "斎藤圭一郎"},
+            {"key": "动画制作", "value": "MADHOUSE"},
+        ],
+    }
+    chars_payload = [
+        {
+            "id": 99999,
+            "name": "路人角色",
+            "relation": "客串",
+            "images": {"grid": "https://lain.bgm.tv/pic/crt/g/guest.jpg"},
+            "actors": [],
+        },
+        {
+            "id": 86246,
+            "name": "フリーレン",
+            "relation": "主角",
+            "images": {"grid": "https://lain.bgm.tv/pic/crt/g/frieren.jpg"},
+            "actors": [{"id": 7575, "name": "種﨑敦美"}],
+        },
+    ]
+    rels_payload = [
+        {
+            "id": 459398,
+            "name": "公式ガイド",
+            "name_cn": "",
+            "relation": "其他",
+            "images": {"common": "https://lain.bgm.tv/r/400/pic/cover/l/guide.jpg"},
+        },
+        {
+            "id": 515759,
+            "name": "葬送のフリーレン 第2期",
+            "name_cn": "葬送的芙莉莲 第二季",
+            "relation": "续集",
+            "images": {"common": "https://lain.bgm.tv/r/400/pic/cover/l/s2.jpg"},
+        },
+    ]
+
+    mocked = MockHttpRouter()
+    mocked.get("https://api.bgm.tv/v0/subjects/400602", status=200, payload=subject_payload)
+    mocked.get(
+        "https://api.bgm.tv/v0/subjects/400602/characters", status=200, payload=chars_payload
+    )
+    mocked.get("https://api.bgm.tv/v0/subjects/400602/subjects", status=200, payload=rels_payload)
+    for img_u in (
+        "https://lain.bgm.tv/pic/cover/l/13/c5/400602_ZI8Y9.jpg",
+        "https://lain.bgm.tv/pic/crt/g/frieren.jpg",
+        "https://lain.bgm.tv/pic/crt/g/guest.jpg",
+        "https://lain.bgm.tv/r/400/pic/cover/l/s2.jpg",
+        "https://lain.bgm.tv/r/400/pic/cover/l/guide.jpg",
+    ):
+        mocked.get(img_u, status=200, body=PNG_1X1, headers={"Content-Type": "image/png"})
+
+    captured_tmpls: list[tuple[str, dict[str, Any]]] = []
+
+    class CapturingSubjectRenderer:
+        async def render_custom_template(
+            self, tmpl_str: str, tmpl_data: dict[str, Any], return_url: bool = False, **_: Any
+        ) -> str:
+            captured_tmpls.append((tmpl_str, tmpl_data))
+            out_p = tmp_path / "bgm_subject_card.jpg"
+            out_p.write_bytes(_make_png_bytes(780, 1350))
+            return str(out_p)
+
+    ctx = Context(html_renderer=CapturingSubjectRenderer())
+    plugin = plugin_pkg.ForumParserPlugin(
+        ctx,
+        config={
+            "parse_options": {"cooldown_seconds": 0},
+            "bangumi": {"enabled": True, "parse_subject": True, "access_token": "bgm_pat_demo123"},
+        },
+    )
+    plugin._temp_mgr = TempFileManager(tmp_path / "bgm_subj_e2e")
+    plugin._http_session = aiohttp.ClientSession(middlewares=[mocked.middleware])
+    plugin._ensure_services()
+
+    # 1. Telegram 平台严格不触发 Bangumi 条目链接
+    tg_ev = AstrMessageEvent("https://bgm.tv/subject/400602", platform_name="telegram")
+    assert plugin_pkg.ForumAutoLinkFilter().filter(tg_ev, {}) is False
+    async with aclosing(plugin.on_forum_link_message(tg_ev)) as agen_tg:
+        assert [r async for r in agen_tg] == []
+
+    # 2. QQ OneBot 平台触发解析：自动携带 Bearer Token、选用 bangumi_subject_card.html，并单次复用封面原图
+    qq_ev = AstrMessageEvent("推荐这部番 https://bgm.tv/subject/400602", platform_name="aiocqhttp")
+    async with aclosing(plugin.on_forum_link_message(qq_ev)) as agen_qq:
+        qq_res = [r async for r in agen_qq]
+
+    assert len(qq_res) == 1
+    assert qq_res[0].kind == "chain"
+    nodes = qq_res[0].payload[0].nodes
+    assert len(nodes) == 3
+    assert "[动画 · TV] 葬送的芙莉莲 (葬送のフリーレン)" in nodes[0].content[0].text
+    assert "⭐ 8.5 (Rank #43 · 37088人评)" in nodes[0].content[0].text
+    assert "28 话" in nodes[0].content[0].text
+    assert nodes[1].name == "Bangumi · 动画条目"
+    assert nodes[2].name == "条目高清封面"
+
+    # 验证渲染模板命中了 bangumi_subject_card.html 且各项结构化字段排序/去重正确
+    subj_tmpl = load_bangumi_subject_card_template()
+    assert len(captured_tmpls) == 1
+    assert captured_tmpls[0][0] == subj_tmpl
+    sm_data = captured_tmpls[0][1]["subject_meta"]
+    assert sm_data["rating_score"] == "8.5"
+    assert sm_data["rating_label"] == "神作"
+    assert len(sm_data["rating_bars"]) == 10
+    assert sm_data["rating_bars"][1]["score"] == 9 and sm_data["rating_bars"][1]["pct"] == 100.0
+    # 主角优先排在客串前，续集优先排在其他前
+    assert sm_data["characters"][0]["name"] == "フリーレン"
+    assert sm_data["characters"][0]["cv"] == "種﨑敦美"
+    assert captured_tmpls[0][1]["related_subjects"][0]["relation"] == "续集"
+    # 标签中奇幻与 meta_tags 去重不重复出现
+    tag_names = [t["name"] for t in sm_data["tags"]]
+    assert tag_names.count("奇幻") == 1
+    # 主封面仅发起 1 次 GET 请求（卡片与合并转发复用 TempScope 本地文件），且 API 请求带上了 Bearer Token
+    cover_gets = [r for r in mocked.requests if "400602_ZI8Y9.jpg" in r[1]]
+    assert len(cover_gets) == 1
+    api_gets = [r for r in mocked.requests if r[1] == "https://api.bgm.tv/v0/subjects/400602"]
+    assert api_gets[0][2].get("Authorization") == "Bearer bgm_pat_demo123"
+
+    # 3. 关闭 parse_subject 时不再解析 /subject/，但小组话题不受影响
+    plugin.config["bangumi"]["parse_subject"] = False
+    async with aclosing(plugin.on_forum_link_message(qq_ev)) as agen_disabled:
+        assert [r async for r in agen_disabled] == []
+
+    # 4. 验证书籍条目（收藏动词自适应“读”）与 404 / 过期 Token 报错回退
+    mocked2 = MockHttpRouter()
+    mocked2.get(
+        "https://api.bgm.tv/v0/subjects/1001",
+        status=200,
+        payload={
+            "id": 1001,
+            "type": 1,
+            "platform": "漫画",
+            "name": "テスト漫画",
+            "name_cn": "测试漫画",
+            "volumes": 12,
+            "eps": 108,
+            "collection": {"wish": 50, "collect": 200, "doing": 30},
+        },
+    )
+    mocked2.get("https://api.bgm.tv/v0/subjects/1001/characters", status=200, payload=[])
+    mocked2.get("https://api.bgm.tv/v0/subjects/1001/subjects", status=200, payload=[])
+    mocked2.get(
+        "https://api.bgm.tv/v0/subjects/9999999",
+        status=404,
+        payload={"title": "Not Found", "description": "resource can't be found"},
+    )
+    mocked2.get("https://api.bgm.tv/v0/subjects/9999999/characters", status=404, payload={})
+    mocked2.get("https://api.bgm.tv/v0/subjects/9999999/subjects", status=404, payload={})
+    # 模拟过期 Token 401 且无令牌重试受限条目 404 -> 抛出 ForumLoginRequiredError
+    mocked2.get(
+        "https://api.bgm.tv/v0/subjects/88888", status=401, payload={"title": "Unauthorized"}
+    )
+    mocked2.get("https://api.bgm.tv/v0/subjects/88888/characters", status=401, payload={})
+    mocked2.get("https://api.bgm.tv/v0/subjects/88888/subjects", status=401, payload={})
+    mocked2.get("https://api.bgm.tv/v0/subjects/88888", status=404, payload={"title": "Not Found"})
+    mocked2.get("https://api.bgm.tv/v0/subjects/88888/characters", status=404, payload={})
+    mocked2.get("https://api.bgm.tv/v0/subjects/88888/subjects", status=404, payload={})
+
+    async with aiohttp.ClientSession(middlewares=[mocked2.middleware]) as sess2:
+        p_book = BangumiParser(sess2)
+        lk_book = parse_forum_url("https://chii.in/subject/1001")
+        assert lk_book is not None
+        book_res = await p_book.parse_thread(lk_book, embed_images=False)
+        assert book_res.subject_meta is not None
+        assert book_res.subject_meta.type_name == "书籍"
+        assert book_res.subject_meta.eps_label == "12 卷 · 108 话"
+        assert book_res.subject_meta.collections == [("想读", 50), ("读过", 200), ("在读", 30)]
+
+        lk_404 = parse_forum_url("https://bangumi.tv/subject/9999999")
+        assert lk_404 is not None
+        with pytest.raises(ForumParseError) as e_404:
+            await p_book.parse_thread(lk_404, embed_images=False)
+        assert "access_token" in str(e_404.value)
+
+        p_bad_tok = BangumiParser(sess2, config={"access_token": "expired_tok"})
+        lk_nsfw = parse_forum_url("https://bangumi.tv/subject/88888")
+        assert lk_nsfw is not None
+        with pytest.raises(ForumLoginRequiredError):
+            await p_bad_tok.parse_thread(lk_nsfw, embed_images=False)
+
+    await plugin.terminate()

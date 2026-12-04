@@ -17,8 +17,12 @@ import aiohttp
 from astrbot.api import logger
 
 from ..html_sanitizer import (
+    MAX_CARD_INLINE_SINGLE_BYTES,
+    MAX_FORWARD_SINGLE_IMAGE_BYTES,
     MiniNode,
     _fetch_image_as_data_uri,
+    _file_to_data_uri_sync,
+    _stream_single_image_to_scope,
     parse_html,
     process_post_html,
 )
@@ -31,11 +35,16 @@ from ..models import (
     ParsedThread,
     ReactionItem,
     RelatedSubject,
+    SubjectCharacterItem,
+    SubjectInfoboxItem,
+    SubjectMeta,
+    SubjectTagItem,
 )
 from ..temp_manager import TempScope
 from .base import DEFAULT_BROWSER_UA, BaseForumParser, parse_cookie_string
 
 BGM_WEB_BASE = "https://bangumi.tv"
+BGM_API_V0_BASE = "https://api.bgm.tv/v0"
 BGM_NEXT_API_BASE = "https://next.bgm.tv/p1"
 BGM_API_UA = (
     "Volundio/astrbot-plugin-forum-parser (https://github.com/Volundio/astrbot-plugin-forum-parser)"
@@ -69,6 +78,160 @@ BMO_SPAN_FALLBACK_RE = re.compile(
 BGM_CLASSIC_GIF_CODES = frozenset({11, 23})
 BGM_BMO_JS_URL = f"{BGM_WEB_BASE}/js/lib/bmo/bmo.js"
 BGM_BMO_MANIFEST_URL = f"{BGM_WEB_BASE}/js/lib/bmo/assets/manifest.local.json"
+
+BGM_SUBJECT_TYPE_MAP: dict[int, tuple[str, str]] = {
+    1: ("书籍", "读"),
+    2: ("动画", "看"),
+    3: ("音乐", "听"),
+    4: ("游戏", "玩"),
+    6: ("三次元", "看"),
+}
+
+SUBJECT_INFOBOX_PRIORITY_KEYS = (
+    "别名",
+    "话数",
+    "集数",
+    "卷数",
+    "放送开始",
+    "发售日",
+    "发行日期",
+    "开始",
+    "播放电视台",
+    "原作",
+    "导演",
+    "监督",
+    "总导演",
+    "系列构成",
+    "脚本",
+    "编剧",
+    "人物设定",
+    "角色设计",
+    "作者",
+    "作画",
+    "插图",
+    "音乐",
+    "艺术家",
+    "作曲",
+    "动画制作",
+    "制作",
+    "开发",
+    "发行",
+    "出版社",
+    "连载杂志",
+    "游戏类型",
+    "平台",
+    "主演",
+    "官方网站",
+)
+
+SUBJECT_RELATION_PRIORITY = {
+    "前传": 0,
+    "续集": 1,
+    "主线故事": 2,
+    "总集篇": 3,
+    "番外篇": 4,
+    "衍生": 5,
+    "相同世界观": 6,
+    "不同演绎": 7,
+    "书籍": 8,
+    "动画": 9,
+    "游戏": 10,
+    "三次元": 11,
+    "原声集": 12,
+    "片头曲": 13,
+    "片尾曲": 14,
+    "插入歌": 15,
+    "角色歌": 16,
+    "广播剧": 17,
+}
+
+
+def _bgm_rating_label(score: float, total: int) -> str:
+    if total <= 0 or score <= 0:
+        return ""
+    if score >= 9.5:
+        return "超神作"
+    if score >= 8.5:
+        return "神作"
+    if score >= 7.5:
+        return "力荐"
+    if score >= 6.5:
+        return "推荐"
+    if score >= 5.5:
+        return "不过不失"
+    if score >= 4.5:
+        return "较差"
+    if score >= 3.5:
+        return "很差"
+    if score >= 2.5:
+        return "不忍直视"
+    return "惨不忍睹"
+
+
+def _format_infobox_value(raw_val: Any) -> str:
+    if isinstance(raw_val, str):
+        val_str = re.sub(r"\s+", " ", raw_val).strip()
+    elif isinstance(raw_val, list):
+        sub_items: list[str] = []
+        for entry in raw_val:
+            if isinstance(entry, dict):
+                k_part = re.sub(r"\s+", " ", str(entry.get("k") or "")).strip()
+                v_part = re.sub(r"\s+", " ", str(entry.get("v") or "")).strip()
+                if not v_part:
+                    continue
+                sub_items.append(f"{k_part}: {v_part}" if k_part else v_part)
+            elif entry is not None:
+                s = re.sub(r"\s+", " ", str(entry)).strip()
+                if s:
+                    sub_items.append(s)
+        if not sub_items:
+            return ""
+        val_str = " / ".join(sub_items[:4])
+        if len(sub_items) > 4:
+            val_str = f"{val_str} 等{len(sub_items)}项"
+    elif raw_val is not None:
+        val_str = re.sub(r"\s+", " ", str(raw_val)).strip()
+    else:
+        return ""
+    if len(val_str) > 110:
+        return val_str[:110].rstrip() + "……"
+    return val_str
+
+
+def _extract_subject_infobox(
+    raw_infobox: Any,
+    *,
+    name_cn: str,
+    name_orig: str,
+    max_items: int = 14,
+) -> list[SubjectInfoboxItem]:
+    if not isinstance(raw_infobox, list):
+        return []
+    prio_index = {k: i for i, k in enumerate(SUBJECT_INFOBOX_PRIORITY_KEYS)}
+    parsed_rows: list[tuple[int, int, SubjectInfoboxItem]] = []
+    seen_keys: set[str] = set()
+
+    for idx, row in enumerate(raw_infobox):
+        if not isinstance(row, dict):
+            continue
+        k = re.sub(r"\s+", " ", str(row.get("key") or "")).strip()
+        if not k or k in seen_keys:
+            continue
+        if k in {"中文名", "简体中文名"} and str(row.get("value") or "").strip() in {
+            name_cn,
+            name_orig,
+        }:
+            continue
+        v = _format_infobox_value(row.get("value"))
+        if not v:
+            continue
+        seen_keys.add(k)
+        rank = prio_index.get(k, 1000 + idx)
+        parsed_rows.append((rank, idx, SubjectInfoboxItem(key=k, value=v)))
+
+    parsed_rows.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in parsed_rows[:max_items]]
+
 
 BGM_KNOWN_BBCODE_TAGS = frozenset(
     {
@@ -384,6 +547,465 @@ class BangumiParser(BaseForumParser):
         raw_cookie = str(self.cfg.get("cookie") or "").strip()
         cookies = parse_cookie_string(raw_cookie) if raw_cookie else {}
         return cookies, bool(cookies)
+
+    @property
+    def _access_token(self) -> str:
+        return str(self.cfg.get("access_token") or "").strip()
+
+    async def _fetch_v0_api_json(
+        self,
+        path: str,
+        *,
+        use_token: bool = True,
+    ) -> tuple[Any, int, str]:
+        """调用 Bangumi 官方 API v0 (`https://api.bgm.tv/v0/...`)。"""
+        url = f"{BGM_API_V0_BASE}/{path.lstrip('/')}"
+        headers = {
+            "User-Agent": BGM_API_UA,
+            "Accept": "application/json",
+        }
+        token = self._access_token if use_token else ""
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        last_err = ""
+        last_status = 0
+        for attempt in range(2):
+            req_headers = dict(headers)
+            if attempt > 0:
+                req_headers["Connection"] = "close"
+            try:
+                async with self.session.get(
+                    url, headers=req_headers, timeout=BGM_REQUEST_TIMEOUT
+                ) as resp:
+                    last_status = resp.status
+                    raw_bytes = await read_response_bounded(resp)
+                    if resp.status == 200:
+                        return json.loads(raw_bytes.decode("utf-8", errors="replace")), 200, ""
+                    err_desc = f"HTTP {resp.status}"
+                    try:
+                        err_obj = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                        if isinstance(err_obj, dict):
+                            desc = str(
+                                err_obj.get("description") or err_obj.get("title") or ""
+                            ).strip()
+                            if desc:
+                                err_desc = f"HTTP {resp.status} ({desc})"
+                    except Exception:
+                        pass
+                    last_err = err_desc
+                    if (resp.status >= 500 or resp.status == 429) and attempt == 0:
+                        continue
+                    return None, resp.status, last_err
+            except Exception as e:
+                last_err = _format_bgm_exc(e)
+                if attempt == 0:
+                    continue
+        return None, last_status, last_err
+
+    async def _parse_subject_entry(
+        self,
+        tid: str,
+        canonical_url: str,
+        *,
+        embed_images: bool,
+        prefetch_data_uri: bool,
+        enable_length_limit: bool,
+        max_content_chars: int,
+        temp_scope: TempScope | None,
+        max_inline_single_bytes: int | None,
+        max_download_single_bytes: int | None,
+    ) -> ParsedThread:
+        """通过 Bangumi 官方 API v0 获取并构建作品条目完整信息。"""
+        has_token = bool(self._access_token)
+        (
+            (subj_data, status_main, err_main),
+            (chars_data, _, _),
+            (rels_data, _, _),
+        ) = await asyncio.gather(
+            self._fetch_v0_api_json(f"subjects/{tid}", use_token=True),
+            self._fetch_v0_api_json(f"subjects/{tid}/characters", use_token=True),
+            self._fetch_v0_api_json(f"subjects/{tid}/subjects", use_token=True),
+        )
+
+        # 若配置的 access_token 过期返回 401，自动无令牌重试一次以保障公开条目仍可正常解析
+        if status_main == 401 and has_token:
+            logger.warning("Bangumi API Access Token 返回 401 未授权，尝试以公开身份重取条目...")
+            (
+                (subj_data, status_main, err_main),
+                (chars_data, _, _),
+                (rels_data, _, _),
+            ) = await asyncio.gather(
+                self._fetch_v0_api_json(f"subjects/{tid}", use_token=False),
+                self._fetch_v0_api_json(f"subjects/{tid}/characters", use_token=False),
+                self._fetch_v0_api_json(f"subjects/{tid}/subjects", use_token=False),
+            )
+            if not isinstance(subj_data, dict):
+                raise ForumLoginRequiredError(
+                    "Bangumi API Access Token 无效或已过期，无法访问该受限条目，请在插件设置中更新 bangumi.access_token。"
+                )
+
+        if not isinstance(subj_data, dict):
+            if status_main == 404:
+                if not has_token:
+                    raise ForumParseError(
+                        f"未找到 Bangumi 条目 #{tid}（条目不存在，或属于 NSFW/受限条目需在插件设置中填写 bangumi.access_token）。"
+                    )
+                raise ForumParseError(
+                    f"未找到 Bangumi 条目 #{tid}（条目不存在或当前令牌无权访问）。"
+                )
+            if status_main == 401:
+                raise ForumLoginRequiredError(
+                    "访问 Bangumi 条目需要有效令牌，请在插件设置中填写 bangumi.access_token。"
+                )
+            raise ForumParseError(f"获取 Bangumi 条目 #{tid} 失败：{err_main or '官方 API 无响应'}")
+
+        try:
+            subj_type = int(subj_data.get("type") or 2)
+        except (TypeError, ValueError):
+            subj_type = 2
+        type_name, verb = BGM_SUBJECT_TYPE_MAP.get(subj_type, ("条目", "看"))
+        platform_str = str(subj_data.get("platform") or "").strip()
+
+        name_orig = html.unescape(str(subj_data.get("name") or "")).strip()
+        name_cn = html.unescape(str(subj_data.get("name_cn") or "")).strip()
+        display_title = name_cn or name_orig or f"Bangumi 条目 #{tid}"
+
+        air_date = str(subj_data.get("date") or "").strip()
+        try:
+            eps_val = int(subj_data.get("eps") or 0)
+        except (TypeError, ValueError):
+            eps_val = 0
+        try:
+            total_eps_val = int(subj_data.get("total_episodes") or 0)
+        except (TypeError, ValueError):
+            total_eps_val = 0
+        try:
+            volumes_val = int(subj_data.get("volumes") or 0)
+        except (TypeError, ValueError):
+            volumes_val = 0
+
+        eff_eps = eps_val if eps_val > 0 else total_eps_val
+        eps_parts: list[str] = []
+        if volumes_val > 0:
+            eps_parts.append(f"{volumes_val} 卷")
+        if eff_eps > 0:
+            unit = "曲" if subj_type == 3 else "话"
+            eps_parts.append(f"{eff_eps} {unit}")
+        eps_label = " · ".join(eps_parts)
+
+        raw_summary = (
+            str(subj_data.get("summary") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        )
+        is_truncated = False
+        if enable_length_limit and max_content_chars > 0 and len(raw_summary) > max_content_chars:
+            raw_summary = raw_summary[:max_content_chars].rstrip() + "……"
+            is_truncated = True
+
+        # 评分与 10~1 分分布柱状图
+        rating_obj = subj_data.get("rating") if isinstance(subj_data.get("rating"), dict) else {}
+        try:
+            rating_score = float(rating_obj.get("score") or 0.0)
+        except (TypeError, ValueError):
+            rating_score = 0.0
+        try:
+            rating_total = int(rating_obj.get("total") or 0)
+        except (TypeError, ValueError):
+            rating_total = 0
+        try:
+            rating_rank = int(rating_obj.get("rank") or 0)
+        except (TypeError, ValueError):
+            rating_rank = 0
+
+        count_map = rating_obj.get("count") if isinstance(rating_obj.get("count"), dict) else {}
+        score_counts = {
+            s: max(0, int(count_map.get(str(s)) or count_map.get(s) or 0)) for s in range(1, 11)
+        }
+        max_bucket = max(score_counts.values(), default=0)
+        rating_bars: list[tuple[int, int, float]] = []
+        if rating_total > 0 and max_bucket > 0:
+            for s in range(10, 0, -1):
+                cnt = score_counts[s]
+                pct = round((cnt / max_bucket) * 100.0, 1) if cnt > 0 else 0.0
+                rating_bars.append((s, cnt, pct))
+
+        # 收藏状态统计（按条目类型自适应 想看/想读/想听/想玩）
+        col_obj = (
+            subj_data.get("collection") if isinstance(subj_data.get("collection"), dict) else {}
+        )
+        col_defs = [
+            (f"想{verb}", "wish"),
+            (f"{verb}过", "collect"),
+            (f"在{verb}", "doing"),
+            ("搁置", "on_hold"),
+            ("抛弃", "dropped"),
+        ]
+        collections: list[tuple[str, int]] = []
+        total_collect_users = 0
+        for label_cn, col_key in col_defs:
+            try:
+                c_val = int(col_obj.get(col_key) or 0)
+            except (TypeError, ValueError):
+                c_val = 0
+            total_collect_users += c_val
+            if c_val > 0:
+                collections.append((label_cn, c_val))
+
+        # 元标签 + 热门用户标签（去重保序）
+        tags_list: list[SubjectTagItem] = []
+        seen_tags: set[str] = set()
+        for mt in subj_data.get("meta_tags") or []:
+            mt_name = str(mt or "").strip()
+            if mt_name and mt_name.lower() not in seen_tags:
+                seen_tags.add(mt_name.lower())
+                tags_list.append(SubjectTagItem(name=mt_name, count=0, is_meta=True))
+        for ut in subj_data.get("tags") or []:
+            if not isinstance(ut, dict):
+                continue
+            ut_name = str(ut.get("name") or "").strip()
+            if not ut_name or ut_name.lower() in seen_tags:
+                continue
+            try:
+                ut_cnt = int(ut.get("count") or 0)
+            except (TypeError, ValueError):
+                ut_cnt = 0
+            seen_tags.add(ut_name.lower())
+            tags_list.append(SubjectTagItem(name=ut_name, count=ut_cnt, is_meta=False))
+            if len(tags_list) >= 16:
+                break
+
+        infobox_items = _extract_subject_infobox(
+            subj_data.get("infobox"), name_cn=name_cn, name_orig=name_orig
+        )
+
+        # 主要角色与配音（主角优先，最多展示 6 名）
+        characters: list[SubjectCharacterItem] = []
+        if isinstance(chars_data, list):
+            role_rank = {"主角": 0, "配角": 1}
+            indexed_chars = [
+                (role_rank.get(str(c.get("relation") or "").strip(), 2), idx, c)
+                for idx, c in enumerate(chars_data)
+                if isinstance(c, dict) and c.get("name")
+            ]
+            indexed_chars.sort(key=lambda x: (x[0], x[1]))
+            for _, _, ch in indexed_chars[:6]:
+                ch_imgs = ch.get("images") if isinstance(ch.get("images"), dict) else {}
+                ch_av = _resolve_bgm_url(
+                    str(ch_imgs.get("grid") or ch_imgs.get("small") or ch_imgs.get("medium") or "")
+                )
+                actors = ch.get("actors") if isinstance(ch.get("actors"), list) else []
+                cv_name = ""
+                if actors and isinstance(actors[0], dict):
+                    cv_name = str(actors[0].get("name") or "").strip()
+                characters.append(
+                    SubjectCharacterItem(
+                        character_id=str(ch.get("id") or ""),
+                        name=str(ch.get("name") or "").strip(),
+                        role=str(ch.get("relation") or "").strip(),
+                        cv=cv_name,
+                        avatar=ch_av,
+                    )
+                )
+
+        # 关联作品条目（前传/续集/原作/衍生优先，最多展示 6 项）
+        related_subjects: list[RelatedSubject] = []
+        if isinstance(rels_data, list):
+            indexed_rels = [
+                (
+                    SUBJECT_RELATION_PRIORITY.get(str(r.get("relation") or "").strip(), 99),
+                    idx,
+                    r,
+                )
+                for idx, r in enumerate(rels_data)
+                if isinstance(r, dict) and (r.get("name_cn") or r.get("name"))
+            ]
+            indexed_rels.sort(key=lambda x: (x[0], x[1]))
+            for _, _, rel in indexed_rels[:6]:
+                r_imgs = rel.get("images") if isinstance(rel.get("images"), dict) else {}
+                r_cov = _resolve_bgm_url(
+                    str(r_imgs.get("common") or r_imgs.get("small") or r_imgs.get("medium") or "")
+                )
+                r_cn = html.unescape(str(rel.get("name_cn") or "")).strip()
+                r_orig = html.unescape(str(rel.get("name") or "")).strip()
+                r_title = r_cn or r_orig
+                r_sub = r_orig if (r_cn and r_orig and r_orig != r_cn) else ""
+                related_subjects.append(
+                    RelatedSubject(
+                        subject_id=str(rel.get("id") or ""),
+                        title=r_title,
+                        subtitle=r_sub,
+                        cover=r_cov,
+                        relation=str(rel.get("relation") or "").strip(),
+                    )
+                )
+
+        # 海报封面与辅助缩略图预拉取（主封面支持 TempScope 单次落盘供合并转发原图复用）
+        imgs_obj = subj_data.get("images") if isinstance(subj_data.get("images"), dict) else {}
+        orig_cover_url = _resolve_bgm_url(
+            str(imgs_obj.get("large") or imgs_obj.get("medium") or imgs_obj.get("common") or "")
+        )
+        card_cover_url = _resolve_bgm_url(
+            str(imgs_obj.get("medium") or imgs_obj.get("common") or imgs_obj.get("large") or "")
+        )
+        post_image_urls = [orig_cover_url] if orig_cover_url else []
+        pre_downloaded_files: dict[int, str] = {}
+        inlined_cover = ""
+
+        eff_inline_cap = (
+            max_inline_single_bytes
+            if (max_inline_single_bytes is not None and max_inline_single_bytes > 0)
+            else MAX_CARD_INLINE_SINGLE_BYTES
+        )
+        eff_dl_cap = (
+            max_download_single_bytes
+            if (max_download_single_bytes is not None and max_download_single_bytes > 0)
+            else MAX_FORWARD_SINGLE_IMAGE_BYTES
+        )
+
+        if embed_images and prefetch_data_uri:
+            thumb_tasks: dict[str, asyncio.Task[str | None]] = {}
+
+            def _sched_thumb(u: str, cap: int = 256 * 1024) -> None:
+                if u and u.startswith("http") and u not in thumb_tasks:
+                    thumb_tasks[u] = asyncio.create_task(
+                        _fetch_image_as_data_uri(
+                            self.session,
+                            u,
+                            referer=canonical_url,
+                            same_site_hosts=BGM_SAME_SITE_HOSTS,
+                            max_bytes=cap,
+                        )
+                    )
+
+            for ch in characters:
+                _sched_thumb(ch.avatar, cap=256 * 1024)
+            for rs in related_subjects:
+                _sched_thumb(rs.cover, cap=384 * 1024)
+
+            if orig_cover_url and temp_scope is not None:
+                fb_covers = (
+                    [card_cover_url] if card_cover_url and card_cover_url != orig_cover_url else []
+                )
+                local_cov, cov_sz = await _stream_single_image_to_scope(
+                    self.session,
+                    orig_cover_url,
+                    temp_scope,
+                    referer=canonical_url,
+                    cookies=None,
+                    same_site_hosts=BGM_SAME_SITE_HOSTS,
+                    max_bytes=max(eff_dl_cap, eff_inline_cap),
+                    fallback_urls=fb_covers,
+                )
+                if local_cov is not None and cov_sz > 0:
+                    pre_downloaded_files[0] = str(local_cov)
+                    if cov_sz <= eff_inline_cap:
+                        try:
+                            inlined_cover = await asyncio.to_thread(
+                                _file_to_data_uri_sync, local_cov
+                            )
+                        except Exception:
+                            inlined_cover = ""
+                    elif card_cover_url and card_cover_url != orig_cover_url:
+                        inlined_cover = (
+                            await _fetch_image_as_data_uri(
+                                self.session,
+                                card_cover_url,
+                                referer=canonical_url,
+                                same_site_hosts=BGM_SAME_SITE_HOSTS,
+                                max_bytes=eff_inline_cap,
+                            )
+                            or ""
+                        )
+            elif card_cover_url:
+                inlined_cover = (
+                    await _fetch_image_as_data_uri(
+                        self.session,
+                        card_cover_url,
+                        referer=canonical_url,
+                        same_site_hosts=BGM_SAME_SITE_HOSTS,
+                        max_bytes=eff_inline_cap,
+                    )
+                    or ""
+                )
+
+            if thumb_tasks:
+                thumb_res = await asyncio.gather(*thumb_tasks.values(), return_exceptions=True)
+                thumb_map = {
+                    u: r
+                    for u, r in zip(thumb_tasks.keys(), thumb_res, strict=True)
+                    if isinstance(r, str) and r
+                }
+            else:
+                thumb_map = {}
+
+            for ch in characters:
+                ch.avatar = thumb_map.get(ch.avatar, "")
+            for rs in related_subjects:
+                rs.cover = thumb_map.get(rs.cover, "")
+        else:
+            for ch in characters:
+                ch.avatar = ""
+            for rs in related_subjects:
+                rs.cover = ""
+
+        subject_meta = SubjectMeta(
+            subject_type=subj_type,
+            type_name=type_name,
+            platform=platform_str,
+            name_orig=name_orig,
+            name_cn=name_cn,
+            cover=inlined_cover,
+            summary=raw_summary,
+            air_date=air_date,
+            eps_label=eps_label,
+            nsfw=bool(subj_data.get("nsfw")),
+            series=bool(subj_data.get("series")),
+            rating_score=rating_score,
+            rating_label=_bgm_rating_label(rating_score, rating_total),
+            rating_rank=rating_rank,
+            rating_total=rating_total,
+            rating_bars=rating_bars,
+            collections=collections,
+            tags=tags_list,
+            infobox=infobox_items,
+            characters=characters,
+        )
+
+        safe_summary_html = (
+            "".join(
+                f"<p>{html.escape(p.strip())}</p>" for p in raw_summary.split("\n") if p.strip()
+            )
+            if raw_summary
+            else ""
+        )
+
+        return ParsedThread(
+            forum=ForumType.BANGUMI,
+            tid=str(subj_data.get("id") or tid),
+            pid="",
+            floor_label=f"{type_name}条目",
+            is_main_post=True,
+            is_thread_author=True,
+            url=canonical_url,
+            title=display_title,
+            author=platform_str or type_name,
+            forum_name=f"Bangumi {type_name}",
+            category=type_name,
+            created_at=air_date,
+            views=total_collect_users if total_collect_users > 0 else None,
+            replies=rating_total if rating_total > 0 else None,
+            content_html=safe_summary_html,
+            is_truncated=is_truncated,
+            truncated_at_chars=len(raw_summary) if is_truncated else 0,
+            post_image_urls=post_image_urls,
+            sub_type="subject",
+            related_subjects=related_subjects,
+            pre_downloaded_files=pre_downloaded_files,
+            has_uninlined_images=bool(
+                embed_images and prefetch_data_uri and orig_cover_url and not inlined_cover
+            ),
+            subject_meta=subject_meta,
+        )
 
     def get_media_auth_context(self) -> tuple[dict[str, str] | None, set[str]]:
         cookies, has_auth = self._build_cookies()
@@ -1273,6 +1895,19 @@ class BangumiParser(BaseForumParser):
     ) -> ParsedThread:
         sub_type = link.sub_type or "group_topic"
         tid = link.tid
+        if sub_type == "subject":
+            return await self._parse_subject_entry(
+                tid,
+                f"{BGM_WEB_BASE}/subject/{tid}",
+                embed_images=embed_images,
+                prefetch_data_uri=prefetch_data_uri,
+                enable_length_limit=enable_length_limit,
+                max_content_chars=max_content_chars,
+                temp_scope=temp_scope,
+                max_inline_single_bytes=max_inline_single_bytes,
+                max_download_single_bytes=max_download_single_bytes,
+            )
+
         target_pid = link.pid
         cookies, has_auth = self._build_cookies()
         req_cookies = cookies if has_auth else None

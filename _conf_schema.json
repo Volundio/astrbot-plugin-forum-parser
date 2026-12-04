@@ -415,8 +415,21 @@
       "enabled": {
         "type": "bool",
         "description": "启用 Bangumi (番组计划) 解析",
-        "hint": "支持解析 bangumi.tv / bgm.tv / chii.in 的小组讨论帖、条目讨论与日志长评（仅在 QQ OneBot 平台生效，Telegram 平台不触发）。",
+        "hint": "支持解析 bangumi.tv / bgm.tv / chii.in 的作品条目详情、小组讨论帖、条目讨论与日志长评（仅在 QQ OneBot 平台生效，Telegram 平台不触发）。",
         "default": true
+      },
+      "parse_subject": {
+        "type": "bool",
+        "description": "启用 Bangumi 条目信息解析",
+        "hint": "开启后自动解析 bangumi.tv / bgm.tv / chii.in 的 /subject/{id} 条目链接，通过 Bangumi 官方 API 获取评分分布、收藏统计、制作信息、主要角色与关联作品并渲染为专属卡片。",
+        "default": true
+      },
+      "access_token": {
+        "type": "string",
+        "description": "Bangumi API Access Token（可选）",
+        "hint": "可选。可在 https://next.bgm.tv/demo/access-token 生成个人令牌；填写后支持通过官方 API 解锁 NSFW / 受限条目信息。",
+        "default": "",
+        "secret": true
       },
       "cookie": {
         "type": "text",

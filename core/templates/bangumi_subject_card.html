@@ -725,7 +725,7 @@
         </div>
         <div class="topbar-right">
           {% if subject_meta.air_date %}
-          <span class="stat-pill">📅 {{ subject_meta.air_date | e }}</span>
+          <span class="stat-pill">📅 {% if subject_meta.date_label %}{{ subject_meta.date_label | e }}：{% endif %}{{ subject_meta.air_date | e }}</span>
           {% endif %}
           {% if subject_meta.eps_label %}
           <span class="stat-pill">{{ subject_meta.eps_label | e }}</span>

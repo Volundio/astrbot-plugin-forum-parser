@@ -730,6 +730,7 @@ async def test_bangumi_subject_v0_api_parse_template_and_onebot_forward(tmp_path
     assert len(nodes) == 3
     assert "[动画 · TV] 葬送的芙莉莲 (葬送のフリーレン)" in nodes[0].content[0].text
     assert "⭐ 8.5 (Rank #43 · 37088人评)" in nodes[0].content[0].text
+    assert "首播日期：2023-09-29" in nodes[0].content[0].text
     assert "28 话" in nodes[0].content[0].text
     assert nodes[1].name == "Bangumi · 动画条目"
     assert nodes[2].name == "条目高清封面"
@@ -739,6 +740,8 @@ async def test_bangumi_subject_v0_api_parse_template_and_onebot_forward(tmp_path
     assert len(captured_tmpls) == 1
     assert captured_tmpls[0][0] == subj_tmpl
     sm_data = captured_tmpls[0][1]["subject_meta"]
+    assert sm_data["air_date"] == "2023-09-29"
+    assert sm_data["date_label"] == "首播日期"
     assert sm_data["rating_score"] == "8.5"
     assert sm_data["rating_label"] == "神作"
     assert len(sm_data["rating_bars"]) == 10
@@ -817,5 +820,192 @@ async def test_bangumi_subject_v0_api_parse_template_and_onebot_forward(tmp_path
         assert lk_nsfw is not None
         with pytest.raises(ForumLoginRequiredError):
             await p_bad_tok.parse_thread(lk_nsfw, embed_images=False)
+
+    await plugin.terminate()
+
+
+async def test_bangumi_subject_date_semantics_across_categories(tmp_path: Path) -> None:
+    """验证各类型 Bangumi 条目的日期取值优先级与语义标签（如连载漫画取开始日为连载开始日、TV动画为首播日期、剧场版/电影为上映日期、游戏为发行日期等）。"""
+    import main as plugin_pkg
+
+    cases: list[tuple[int, dict[str, Any], str, str]] = [
+        # 1. 连载漫画（subject/450713 真实结构：顶层 date 为第1卷发售日 2023-07-22，Infobox 含开始 2023-01-31 -> 取连载开始日 2023-01-31）
+        (
+            450713,
+            {
+                "id": 450713,
+                "type": 1,
+                "platform": "漫画",
+                "series": True,
+                "name": "RTA走者はゲーム世界から帰れない",
+                "name_cn": "RTA玩家无法从游戏世界中回来",
+                "date": "2023-07-22",
+                "rating": {"rank": 6522, "total": 31, "score": 6.8, "count": {}},
+                "infobox": [
+                    {"key": "出版社", "value": "KADOKAWA"},
+                    {"key": "发售日", "value": "2023-07-22"},
+                    {"key": "开始", "value": "2023-01-31(创刊号)"},
+                ],
+            },
+            "连载开始日",
+            "2023-01-31",
+        ),
+        # 2. 单行本/短篇书籍（无连载开始字段，仅有发售日 -> 发售日）
+        (
+            342254,
+            {
+                "id": 342254,
+                "type": 1,
+                "platform": "漫画",
+                "series": False,
+                "name": "ルックバック",
+                "name_cn": "蓦然回首",
+                "date": "2021-09-03",
+                "infobox": [{"key": "发售日", "value": "2021-09-03"}],
+            },
+            "发售日",
+            "2021-09-03",
+        ),
+        # 3. TV 动画（subject/624085 -> 首播日期）
+        (
+            624085,
+            {
+                "id": 624085,
+                "type": 2,
+                "platform": "TV",
+                "series": False,
+                "name": "凶乱令嬢ニア・リストン",
+                "name_cn": "乱世千金倪亚‧利斯顿",
+                "date": "2026-10-06",
+                "eps": 25,
+                "infobox": [{"key": "放送开始", "value": "2026年10月6日"}],
+            },
+            "首播日期",
+            "2026-10-06",
+        ),
+        # 4. 剧场版动画（-> 上映日期）
+        (
+            160209,
+            {
+                "id": 160209,
+                "type": 2,
+                "platform": "剧场版",
+                "name": "君の名は。",
+                "name_cn": "你的名字。",
+                "date": "2016-08-26",
+                "infobox": [{"key": "上映年度", "value": "2016年8月26日"}],
+            },
+            "上映日期",
+            "2016-08-26",
+        ),
+        # 5. OVA 动画（无放送开始 -> 发售日）
+        (
+            493,
+            {
+                "id": 493,
+                "type": 2,
+                "platform": "OVA",
+                "name": "HELLSING OVA",
+                "date": "",
+                "infobox": [{"key": "发售日", "value": "2006年2月10日"}],
+            },
+            "发售日",
+            "2006-02-10",
+        ),
+        # 6. 音乐专辑（type=3 -> 发售日期）
+        (
+            258310,
+            {
+                "id": 258310,
+                "type": 3,
+                "platform": "",
+                "name": "Bahia",
+                "date": "1996-07-24",
+                "infobox": [{"key": "发售日期", "value": "1996-07-24"}],
+            },
+            "发售日期",
+            "1996-07-24",
+        ),
+        # 7. 游戏（type=4 -> 发行日期）
+        (
+            60004,
+            {
+                "id": 60004,
+                "type": 4,
+                "platform": "游戏",
+                "name": "Portal",
+                "date": "2007-10-10",
+                "infobox": [{"key": "发行日期", "value": "2007年10月10日"}],
+            },
+            "发行日期",
+            "2007-10-10",
+        ),
+        # 8. 三次元电视剧（type=6 日剧 -> 首播日期）
+        (
+            1346,
+            {
+                "id": 1346,
+                "type": 6,
+                "platform": "日剧",
+                "name": "コード・ブルー",
+                "date": "2008-07-03",
+                "infobox": [{"key": "开始", "value": "2008年7月3日"}],
+            },
+            "首播日期",
+            "2008-07-03",
+        ),
+        # 9. 三次元电影（type=6 电影 -> 上映日期）
+        (
+            60006,
+            {
+                "id": 60006,
+                "type": 6,
+                "platform": "电影",
+                "name": "Oppenheimer",
+                "name_cn": "奥本海默",
+                "date": "2023-07-21",
+                "infobox": [{"key": "上映日期", "value": "2023-07-21"}],
+            },
+            "上映日期",
+            "2023-07-21",
+        ),
+    ]
+
+    mocked = MockHttpRouter()
+    for sid, payload, _, _ in cases:
+        mocked.get(f"https://api.bgm.tv/v0/subjects/{sid}", status=200, payload=payload)
+        mocked.get(f"https://api.bgm.tv/v0/subjects/{sid}/characters", status=200, payload=[])
+        mocked.get(f"https://api.bgm.tv/v0/subjects/{sid}/subjects", status=200, payload=[])
+
+    class DummySubjectRenderer:
+        async def render_custom_template(
+            self, tmpl_str: str, tmpl_data: dict[str, Any], return_url: bool = False, **_: Any
+        ) -> str:
+            out_p = tmp_path / f"subj_{tmpl_data['tid']}.jpg"
+            out_p.write_bytes(_make_png_bytes(780, 900))
+            return str(out_p)
+
+    ctx = Context(html_renderer=DummySubjectRenderer())
+    plugin = plugin_pkg.ForumParserPlugin(
+        ctx,
+        config={
+            "parse_options": {"cooldown_seconds": 0},
+            "bangumi": {"enabled": True, "parse_subject": True},
+        },
+    )
+    plugin._temp_mgr = TempFileManager(tmp_path / "bgm_date_semantics")
+    plugin._http_session = aiohttp.ClientSession(middlewares=[mocked.middleware])
+    plugin._ensure_services()
+
+    for sid, _, expected_label, expected_date in cases:
+        ev = AstrMessageEvent(f"https://bangumi.tv/subject/{sid}", platform_name="aiocqhttp")
+        async with aclosing(plugin.on_forum_link_message(ev)) as agen:
+            res = [r async for r in agen]
+        assert len(res) == 1
+        summary_txt = res[0].payload[0].nodes[0].content[0].text
+        assert f"{expected_label}：{expected_date}" in summary_txt
+        assert f"  |  日期：{expected_date}" not in summary_txt
+        if sid == 450713:
+            assert "2023-07-22" not in summary_txt
 
     await plugin.terminate()

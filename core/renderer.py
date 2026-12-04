@@ -241,6 +241,7 @@ def build_template_payload(
             "cover": sm.cover,
             "summary_paragraphs": [p.strip() for p in (sm.summary or "").split("\n") if p.strip()],
             "air_date": sm.air_date,
+            "date_label": sm.date_label or "日期",
             "eps_label": sm.eps_label,
             "nsfw": sm.nsfw,
             "series": sm.series,

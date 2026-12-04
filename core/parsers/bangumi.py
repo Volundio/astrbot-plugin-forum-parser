@@ -93,9 +93,16 @@ SUBJECT_INFOBOX_PRIORITY_KEYS = (
     "集数",
     "卷数",
     "放送开始",
-    "发售日",
-    "发行日期",
+    "上映年度",
+    "上映日期",
+    "连载开始",
     "开始",
+    "发售日",
+    "发售日期",
+    "发行日期",
+    "出版日期",
+    "播放结束",
+    "结束",
     "播放电视台",
     "原作",
     "导演",
@@ -231,6 +238,147 @@ def _extract_subject_infobox(
 
     parsed_rows.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in parsed_rows[:max_items]]
+
+
+BGM_DATE_YMD_RE = re.compile(
+    r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?(?!\d)"
+)
+BGM_DATE_YM_RE = re.compile(r"^(\d{4})\s*[-/.年]\s*(\d{1,2})(?:\s*月|\b|$|[（(])")
+
+
+def _normalize_bgm_date_str(raw: str) -> str:
+    """将 Bangumi Wiki Infobox 或 API 中的日期文本规整为统一格式（优先 YYYY-MM-DD）。"""
+    s = re.sub(r"\s+", " ", (raw or "").strip())
+    if not s:
+        return ""
+    m_ymd = BGM_DATE_YMD_RE.search(s)
+    if m_ymd:
+        y, mo, d = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+    m_ym = BGM_DATE_YM_RE.match(s)
+    if m_ym:
+        y, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        if 1 <= mo <= 12:
+            return f"{y:04d}-{mo:02d}"
+    cleaned = re.sub(r"\s*[（(].*[）)]$", "", s).strip()
+    return (cleaned or s)[:32]
+
+
+def _find_infobox_date(raw_infobox: Any, keys: tuple[str, ...]) -> tuple[str, str]:
+    """按优先级从原始 Infobox 列表中检索指定键的首个有效日期值。"""
+    if not isinstance(raw_infobox, list):
+        return "", ""
+    key_map: dict[str, str] = {}
+    for row in raw_infobox:
+        if not isinstance(row, dict):
+            continue
+        k = re.sub(r"\s+", " ", str(row.get("key") or "")).strip()
+        if not k or k in key_map:
+            continue
+        raw_val = row.get("value")
+        candidate = ""
+        if isinstance(raw_val, str):
+            candidate = raw_val.strip()
+        elif isinstance(raw_val, list):
+            for entry in raw_val:
+                if isinstance(entry, dict):
+                    v_part = str(entry.get("v") or "").strip()
+                    if v_part:
+                        candidate = v_part
+                        break
+                elif entry is not None:
+                    s_part = str(entry).strip()
+                    if s_part:
+                        candidate = s_part
+                        break
+        elif raw_val is not None:
+            candidate = str(raw_val).strip()
+        norm_val = _normalize_bgm_date_str(candidate)
+        if norm_val:
+            key_map[k] = norm_val
+
+    for target_key in keys:
+        if target_key in key_map:
+            return target_key, key_map[target_key]
+    return "", ""
+
+
+def _resolve_subject_date_and_label(
+    *,
+    subj_type: int,
+    platform_str: str,
+    series: bool,
+    api_date: str,
+    raw_infobox: Any,
+) -> tuple[str, str]:
+    """根据条目分类、平台细分与 Infobox 字段解析最贴切的日期值与语义化标签。"""
+    norm_api_date = _normalize_bgm_date_str(api_date)
+    plat = (platform_str or "").strip()
+    plat_upper = plat.upper()
+
+    # 1 = 书籍：连载漫画/小说优先取 Infobox `开始` 作为“连载开始日”，单行本/画集等使用“发售日”/“出版日期”
+    if subj_type == 1:
+        _, serial_date = _find_infobox_date(
+            raw_infobox, ("开始", "连载开始", "连载开始日", "开始连载")
+        )
+        if serial_date:
+            return serial_date, "连载开始日"
+        rel_key, rel_date = _find_infobox_date(
+            raw_infobox, ("发售日", "发售日期", "出版日期", "发行日期")
+        )
+        if rel_key == "出版日期":
+            return (norm_api_date or rel_date), "出版日期"
+        if rel_key == "发行日期":
+            return (norm_api_date or rel_date), "发行日期"
+        if rel_date:
+            return (norm_api_date or rel_date), "发售日"
+        if series or plat == "漫画":
+            return norm_api_date, "连载开始日"
+        return norm_api_date, "发售日"
+
+    # 2 = 动画：TV/WEB 为“首播日期”，剧场版/电影为“上映日期”，OVA/OAD 碟片为“发售日”
+    if subj_type == 2:
+        _, broadcast_date = _find_infobox_date(raw_infobox, ("放送开始", "首播", "首播日期"))
+        _, movie_date = _find_infobox_date(raw_infobox, ("上映年度", "上映日期", "公映日期"))
+        _, disc_date = _find_infobox_date(raw_infobox, ("发售日", "发售日期", "发行日期"))
+        _, start_date = _find_infobox_date(raw_infobox, ("开始",))
+
+        if "剧场版" in plat or "电影" in plat or (movie_date and not broadcast_date):
+            return (norm_api_date or movie_date or start_date), "上映日期"
+        if plat_upper in {"OVA", "OAD"} and not broadcast_date:
+            return (norm_api_date or disc_date or start_date), "发售日"
+        if not plat and disc_date and not broadcast_date and not movie_date:
+            return (norm_api_date or disc_date), "发售日"
+        return (
+            norm_api_date or broadcast_date or start_date or movie_date or disc_date
+        ), "首播日期"
+
+    # 3 = 音乐：专辑/单曲统一采用“发售日期”（若仅标注“发行日期”则跟随）
+    if subj_type == 3:
+        rel_key, rel_date = _find_infobox_date(raw_infobox, ("发售日期", "发行日期", "发售日"))
+        if rel_key == "发行日期":
+            return (norm_api_date or rel_date), "发行日期"
+        return (norm_api_date or rel_date), "发售日期"
+
+    # 4 = 游戏：统一采用“发行日期”
+    if subj_type == 4:
+        _, rel_date = _find_infobox_date(raw_infobox, ("发行日期", "发售日期", "发售日"))
+        return (norm_api_date or rel_date), "发行日期"
+
+    # 6 = 三次元：电影/剧场版为“上映日期”，电视剧/日剧/欧美剧/综艺等为“首播日期”
+    if subj_type == 6:
+        _, movie_date = _find_infobox_date(raw_infobox, ("上映日期", "上映年度", "公映日期"))
+        _, show_date = _find_infobox_date(raw_infobox, ("开始", "放送开始", "首播", "首播日期"))
+        _, disc_date = _find_infobox_date(raw_infobox, ("发售日", "发售日期", "发行日期"))
+
+        if "电影" in plat or "剧场版" in plat or "影院" in plat or (movie_date and not show_date):
+            return (norm_api_date or movie_date or show_date), "上映日期"
+        if disc_date and not show_date and not movie_date:
+            return (norm_api_date or disc_date), "发售日"
+        return (norm_api_date or show_date or movie_date), "首播日期"
+
+    return norm_api_date, "日期"
 
 
 BGM_KNOWN_BBCODE_TAGS = frozenset(
@@ -671,7 +819,14 @@ class BangumiParser(BaseForumParser):
         name_cn = html.unescape(str(subj_data.get("name_cn") or "")).strip()
         display_title = name_cn or name_orig or f"Bangumi 条目 #{tid}"
 
-        air_date = str(subj_data.get("date") or "").strip()
+        is_series = bool(subj_data.get("series"))
+        air_date, date_label = _resolve_subject_date_and_label(
+            subj_type=subj_type,
+            platform_str=platform_str,
+            series=is_series,
+            api_date=str(subj_data.get("date") or ""),
+            raw_infobox=subj_data.get("infobox"),
+        )
         try:
             eps_val = int(subj_data.get("eps") or 0)
         except (TypeError, ValueError):
@@ -957,9 +1112,10 @@ class BangumiParser(BaseForumParser):
             cover=inlined_cover,
             summary=raw_summary,
             air_date=air_date,
+            date_label=date_label,
             eps_label=eps_label,
             nsfw=bool(subj_data.get("nsfw")),
-            series=bool(subj_data.get("series")),
+            series=is_series,
             rating_score=rating_score,
             rating_label=_bgm_rating_label(rating_score, rating_total),
             rating_rank=rating_rank,

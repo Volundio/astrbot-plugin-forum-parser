@@ -454,7 +454,7 @@ class ForumParserPlugin(Star):
             else:
                 meta_parts.append("⭐ 暂无评分")
             if sm.air_date:
-                meta_parts.append(f"日期：{sm.air_date}")
+                meta_parts.append(f"{sm.date_label or '日期'}：{sm.air_date}")
             if sm.eps_label:
                 meta_parts.append(sm.eps_label)
         else:

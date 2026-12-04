@@ -121,6 +121,7 @@ class SubjectMeta:
     cover: str = ""
     summary: str = ""
     air_date: str = ""
+    date_label: str = "日期"
     eps_label: str = ""
     nsfw: bool = False
     series: bool = False
